@@ -16,7 +16,6 @@ import (
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
 	"stremio-cliuwu/internal/store"
-	"stremio-cliuwu/internal/stremio"
 )
 
 // Options is what the command line asked for.
@@ -111,7 +110,7 @@ func Run(opts Options) {
 	// LoadAddons waits for every one of them, and the http client allows
 	// fifteen seconds — so a single unresponsive addon held the whole launch.
 	// This is a background goroutine, which is what Send is for.
-	go func() { prog.Send(addonsReadyMsg{Addons: stremio.LoadAddons(refs)}) }()
+	go func() { prog.Send(addonsReadyMsg{Addons: store.LoadAddons(refs)}) }()
 
 	// Index only — no folder walk at startup. R on the downloads screen
 	// rescans when the index and the disk have drifted apart.

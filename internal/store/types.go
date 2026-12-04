@@ -9,7 +9,7 @@ import (
 // configVersion is bumped whenever a new field needs a non-zero default.
 // Without this, adding a bool to the struct silently gives every existing
 // install `false`, because encoding/json just leaves absent fields alone.
-const configVersion = 16
+const configVersion = 17
 
 type Config struct {
 	Version          int    `json:"version"`
@@ -28,7 +28,8 @@ type Config struct {
 	AutoResume     bool     `json:"auto_resume"`
 	CloseMpvOnExit bool     `json:"close_mpv_on_exit"`
 	CachedFirst    bool     `json:"cached_first"`
-	RetryLoads     bool     `json:"retry_loads"` // load a stream once more if it fails
+	RetryLoads     bool     `json:"retry_loads"`   // load a stream once more if it fails
+	UpdateChecks   bool     `json:"update_checks"` // ask github for a newer release in settings
 	Accent         string   `json:"accent"`
 	AutoInfo       bool     `json:"auto_info"`
 	Posters        bool     `json:"posters"`
@@ -129,6 +130,11 @@ func (c *Config) SetDefaults() bool {
 
 	if c.Version < 16 {
 		c.RetryLoads = true
+		changed = true
+	}
+
+	if c.Version < 17 {
+		c.UpdateChecks = true
 		changed = true
 	}
 

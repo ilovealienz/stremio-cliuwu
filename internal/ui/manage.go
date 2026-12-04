@@ -299,7 +299,7 @@ func (s *addonsScreen) refresh() tea.Cmd {
 			for _, r := range refs.Items {
 				all.Items = append(all.Items, stremio.AddonRef{URL: r.URL})
 			}
-			return addonsLoadedMsg{id: id, addons: stremio.LoadAddons(all)}
+			return addonsLoadedMsg{id: id, addons: store.LoadAddons(all)}
 		},
 	)
 }
@@ -458,7 +458,12 @@ func newSettingsScreen() *settingsScreen {
 	return s
 }
 
-func (s *settingsScreen) Init() tea.Cmd { return update.Check() }
+func (s *settingsScreen) Init() tea.Cmd {
+	if !ctx.cfg.UpdateChecks {
+		return nil
+	}
+	return update.Check()
+}
 
 func (s *settingsScreen) Title() string { return "settings" }
 
@@ -599,11 +604,15 @@ func (s *settingsScreen) rebuild() {
 
 		{head: ""},
 		{head: "streams"},
-		{label: "preferred quality", sub: "streams matching this sort first", badge: orDash(c.PreferredQuality), act: func() tea.Cmd {
-			return s.prompt("preferred quality", "1080p", ctx.cfg.PreferredQuality, func(v string) tea.Cmd {
+		{label: "preferred quality", sub: "streams matching this sort first, earlier terms first", badge: orDash(c.PreferredQuality), act: func() tea.Cmd {
+			return s.prompt("preferred quality", `"1080p HDR", 1080p, kitsune`, ctx.cfg.PreferredQuality, func(v string) tea.Cmd {
 				ctx.cfg.PreferredQuality = v
 				return s.save()
-			}, "substring match on the stream name, e.g. 2160p / 1080p / HDR")
+			},
+				"comma-separated, earliest first: kitsune, 1080p",
+				"whole words like blocked terms; word* matches starts",
+				`quotes keep a phrase together: "1080p HDR"`,
+				"checks the name, description and file name")
 		}},
 		{label: "cached streams first", sub: "float instantly-available debrid results", badge: onOff(c.CachedFirst), act: func() tea.Cmd {
 			ctx.cfg.CachedFirst = !ctx.cfg.CachedFirst
@@ -782,6 +791,14 @@ func (s *settingsScreen) rebuild() {
 				return s.save()
 			})
 		}},
+		{label: "check for updates", sub: "ask github for a newer release when settings opens", badge: onOff(c.UpdateChecks), act: func() tea.Cmd {
+			ctx.cfg.UpdateChecks = !ctx.cfg.UpdateChecks
+			s.update = update.Info{}
+			if ctx.cfg.UpdateChecks {
+				return tea.Batch(s.save(), update.Check())
+			}
+			return s.save()
+		}},
 		{label: "poster protocol", sub: "how posters are drawn", badge: orDash(c.KittyMode),
 			act: func() tea.Cmd {
 				ctx.cfg.KittyMode = poster.NextKittyMode(ctx.cfg.KittyMode)
@@ -803,7 +820,9 @@ func (s *settingsScreen) rebuild() {
 
 func (s *settingsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	if m, ok := msg.(update.CheckedMsg); ok {
-		s.update = m.Info
+		if ctx.cfg.UpdateChecks { // one still in flight when they were turned off
+			s.update = m.Info
+		}
 		return s, nil
 	}
 

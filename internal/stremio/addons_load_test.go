@@ -2,9 +2,12 @@ package stremio
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadAddons(t *testing.T) {
@@ -59,4 +62,71 @@ func TestCleanErr(t *testing.T) {
 	if CleanErr(plain) != plain {
 		t.Fatal("non-url error changed")
 	}
+}
+
+// An addon that's slow or down loads from its saved manifest; one that
+// answers that it's wrong still fails, and one that answers isn't replaced.
+func TestLoadAddonsWithSaved(t *testing.T) {
+	saved, savedTimeout := HTTPClient.Transport, HTTPClient.Timeout
+	HTTPClient.Transport, HTTPClient.Timeout = savedWorld{}, 300*time.Millisecond
+	t.Cleanup(func() { HTTPClient.Transport, HTTPClient.Timeout = saved, savedTimeout; ClearCaches() })
+	ClearCaches()
+
+	addr := func(host string) string { return "https://" + host + "/manifest.json" }
+	hosts := []string{"slow.test", "broken.test", "gone.test", "page.test", "up.test", "new.test", "busy.test", "denied.test"}
+	var al AddonList
+	old := map[string]Manifest{}
+	for _, h := range hosts {
+		al.Items = append(al.Items, AddonRef{URL: addr(h)})
+		if h != "new.test" {
+			old[addr(h)] = Manifest{ID: h, Name: "saved " + h}
+		}
+	}
+	got := LoadAddonsWith(al, old)
+	for i, want := range []struct {
+		name  string
+		saved bool
+		fails bool
+	}{
+		{"saved slow.test", true, false},   // timed out
+		{"saved broken.test", true, false}, // 500
+		{"", false, true},                  // 404: the url is wrong
+		{"", false, true},                  // answered, but not a manifest
+		{"Up", false, false},               // answered: the new one wins
+		{"", false, true},                  // down with nothing saved
+		{"saved busy.test", true, false},   // 429: rate limited
+		{"", false, true},                  // 401: the key is wrong
+	} {
+		a := got[i]
+		if (a.Err != nil) != want.fails || a.Saved != want.saved || (!want.fails && a.Manifest.Name != want.name) {
+			t.Errorf("%s: name %q saved %v err %v", hosts[i], a.Manifest.Name, a.Saved, a.Err)
+		}
+	}
+}
+
+// savedWorld hangs on slow.test and new.test, fails with a 500 on
+// broken.test, a 404 on gone.test, a 429 on busy.test and a 401 on
+// denied.test, and answers on page.test with something that isn't a manifest.
+type savedWorld struct{}
+
+func (savedWorld) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	switch r.URL.Host {
+	case "slow.test", "new.test":
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	case "broken.test":
+		rec.WriteHeader(http.StatusInternalServerError)
+	case "gone.test":
+		rec.WriteHeader(http.StatusNotFound)
+	case "busy.test":
+		rec.WriteHeader(http.StatusTooManyRequests)
+	case "denied.test":
+		rec.WriteHeader(http.StatusUnauthorized)
+	case "page.test":
+		rec.WriteString(`{"error":"invalid key"}`)
+	default:
+		rec.WriteString(`{"id":"up","name":"Up","resources":["stream"]}`)
+	}
+	return rec.Result(), nil
 }

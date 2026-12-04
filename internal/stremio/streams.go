@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -119,25 +120,51 @@ func StreamCached(s Stream) int {
 	return 0
 }
 
-// SortStreams orders the stream list. Cached-first matters more than
-// resolution in practice: picking an uncached debrid result means waiting for
-// the provider to fetch the torrent before mpv gets anything at all.
 // matchWords flattens a release name so terms can be matched against it.
 //
 // Release naming has no agreed separator — the same tag turns up as "AI
 // Upscale", "AI.Upscale" and "Ai_Upscaled" depending on who packed it. Every
 // separator becomes a space, so one term covers all of them, and the result
 // is padded so callers can anchor to word boundaries.
+//
+// Anything but a letter or digit separates, so emoji and brackets glued to a
+// word in an addon's format don't hide it.
 func matchWords(s string) string {
-	s = strings.ToLower(s)
-	s = strings.Map(func(r rune) rune {
-		switch r {
-		case '.', '_', '-', '[', ']', '(', ')', '{', '}', ',', '+', '/', ':':
-			return ' '
+	return " " + strings.Join(strings.Fields(strings.Map(foldRune, s)), " ") + " "
+}
+
+// smallCaps are the letters AIOStreams' smallcaps formatting uses.
+var smallCaps = map[rune]rune{}
+
+func init() {
+	for i, r := range []rune("ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ") {
+		smallCaps[r] = 'a' + rune(i)
+	}
+}
+
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		switch {
+		case 'a' <= r && r <= 'z', '0' <= r && r <= '9':
+			return r
+		case 'A' <= r && r <= 'Z':
+			return r + 'a' - 'A'
+		}
+		return ' '
+	}
+	switch {
+	case r == '\u200b': // zero-width space
+		return ' '
+	case unicode.Is(unicode.Cf, r), 0xfe00 <= r && r <= 0xfe0f:
+		return -1 // zero-width joiners and the like, emoji variation selectors
+	case unicode.IsLetter(r), unicode.IsDigit(r), unicode.In(r, unicode.Mn, unicode.Mc):
+		r = unicode.ToLower(r)
+		if c, ok := smallCaps[r]; ok {
+			return c
 		}
 		return r
-	}, s)
-	return " " + strings.Join(strings.Fields(s), " ") + " "
+	}
+	return ' '
 }
 
 // StreamBlocked reports whether a stream matches any of your blocked terms.
@@ -155,32 +182,63 @@ func StreamBlocked(s Stream, terms []string) bool {
 	if len(terms) == 0 {
 		return false
 	}
-	hay := matchWords(s.Name + " " + s.Title + " " + s.Description + " " +
-		s.BehaviorHints.Filename)
-
+	hay := streamWords(s)
 	for _, raw := range terms {
-		t := strings.TrimSpace(raw)
-		if t == "" {
-			continue
-		}
-
-		prefix := strings.HasSuffix(t, "*")
-		t = matchWords(strings.TrimSuffix(t, "*"))
-		if t = strings.TrimSuffix(t, " "); t == "" || t == " " {
-			continue
-		}
-
-		if prefix {
-			if strings.Contains(hay, t) { // t still carries its leading space
-				return true
-			}
-			continue
-		}
-		if strings.Contains(hay, t+" ") {
+		if t, ok := parseTerm(raw); ok && t.in(hay) {
 			return true
 		}
 	}
 	return false
+}
+
+func streamWords(s Stream) string {
+	return matchWords(s.Name + " " + s.Title + " " + s.Description + " " + s.BehaviorHints.Filename)
+}
+
+// term is a typed term ready to match against matchWords output: whole
+// words, or the start of a word with a trailing *. It has a leading space,
+// and a trailing one unless it's a prefix.
+type term string
+
+func parseTerm(raw string) (term, bool) {
+	t := strings.TrimSpace(raw)
+	prefix := strings.HasSuffix(t, "*")
+	w := strings.TrimSuffix(matchWords(strings.TrimSuffix(t, "*")), " ")
+	if strings.TrimSpace(w) == "" {
+		return "", false
+	}
+	if !prefix {
+		w += " "
+	}
+	return term(w), true
+}
+
+func (t term) in(hay string) bool { return strings.Contains(hay, string(t)) }
+
+// PreferredTerms splits the preferred quality setting on commas. Quotes keep
+// a phrase with a comma in it together.
+func PreferredTerms(setting string) []string {
+	var out []string
+	var cur strings.Builder
+	quoted := false
+	add := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			out = append(out, t)
+		}
+		cur.Reset()
+	}
+	for _, r := range setting {
+		switch {
+		case r == '"' || r == '“' || r == '”':
+			quoted = !quoted
+		case r == ',' && !quoted:
+			add()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	add()
+	return out
 }
 
 // SortStreams orders by addon priority, then cached, then quality.
@@ -190,35 +248,59 @@ func StreamBlocked(s Stream, terms []string) bool {
 // scores as unknown — sank below one whose results are detectably cached,
 // however high you'd placed it. Reordering the list then looked like it did
 // nothing at all for that addon.
+//
+// Preferred quality is a list, earliest first: a stream matching an earlier
+// term sorts above one matching only later ones, and matching more breaks a
+// tie, so "kitsune, 1080p" puts Kitsune's 1080p above its other releases.
 func SortStreams(streams []Stream, preferred string, cachedFirst bool) []Stream {
-	pref := strings.ToUpper(preferred)
-
-	score := func(s Stream) (int, int) {
-		cache := 0
-		if cachedFirst {
-			cache = StreamCached(s)
+	var terms []term
+	for _, raw := range PreferredTerms(preferred) {
+		if t, ok := parseTerm(raw); ok && len(terms) < 63 {
+			terms = append(terms, t)
 		}
-		quality := 0
-		if pref != "" && strings.Contains(strings.ToUpper(s.Name+s.Title), pref) {
-			quality = 1
-		}
-		return cache, quality
 	}
-
-	sort.SliceStable(streams, func(i, j int) bool {
-		a, b := streams[i], streams[j]
-		if a.Rank != b.Rank {
-			return a.Rank < b.Rank
+	keys := make([]streamKeys, len(streams))
+	for i, s := range streams {
+		if cachedFirst {
+			keys[i].cache = StreamCached(s)
 		}
-
-		ca, qa := score(a)
-		cb, qb := score(b)
-		if ca != cb {
-			return ca > cb
+		if len(terms) > 0 {
+			hay := streamWords(s)
+			for j, t := range terms {
+				if t.in(hay) {
+					keys[i].quality |= 1 << (len(terms) - 1 - j)
+				}
+			}
 		}
-		return qa > qb
-	})
+	}
+	sort.Stable(byKeys{streams, keys})
 	return streams
+}
+
+type streamKeys struct {
+	cache   int
+	quality uint64
+}
+
+// byKeys sorts streams with their keys worked out once beforehand.
+type byKeys struct {
+	s []Stream
+	k []streamKeys
+}
+
+func (b byKeys) Len() int { return len(b.s) }
+func (b byKeys) Swap(i, j int) {
+	b.s[i], b.s[j] = b.s[j], b.s[i]
+	b.k[i], b.k[j] = b.k[j], b.k[i]
+}
+func (b byKeys) Less(i, j int) bool {
+	if b.s[i].Rank != b.s[j].Rank {
+		return b.s[i].Rank < b.s[j].Rank
+	}
+	if b.k[i].cache != b.k[j].cache {
+		return b.k[i].cache > b.k[j].cache
+	}
+	return b.k[i].quality > b.k[j].quality
 }
 
 // ReleaseName is a stream's file or release name. The filename hint wins;

@@ -187,6 +187,9 @@ func AddonItem(ref stremio.AddonRef, a *stremio.Addon) Item {
 		if len(a.Manifest.Catalogs) > 0 {
 			caps = append(caps, fmt.Sprintf("%d catalog(s)", len(a.Manifest.Catalogs)))
 		}
+		if a.Saved {
+			caps = append([]string{"didn't answer, using its last copy"}, caps...)
+		}
 		sub = strings.Join(caps, " · ")
 		if a.Manifest.Version != "" {
 			badge = grey("v" + a.Manifest.Version)

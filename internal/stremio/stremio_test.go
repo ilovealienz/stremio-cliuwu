@@ -2,6 +2,7 @@ package stremio
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -89,6 +90,96 @@ func TestSortStreams(t *testing.T) {
 		"1080p+cached": names(SortStreams(mk(), "1080p", true)),
 		"4k+cached":    names(SortStreams(mk(), "4k", true)),
 	})
+}
+
+func TestPreferredTerms(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                            "",
+		"1080p":                       "1080p",
+		" kitsune , 1080p ,, ":        "kitsune|1080p",
+		`"1080p HDR", 1080p, kitsune`: "1080p HDR|1080p|kitsune",
+		`"Dual Audio, 1080p", x265`:   "Dual Audio, 1080p|x265",
+		`“1080p, HDR”, 720p`:          "1080p, HDR|720p",
+		`"unclosed, still one`:        "unclosed, still one",
+		`"",`:                         "",
+	} {
+		if got := strings.Join(PreferredTerms(in), "|"); got != want {
+			t.Errorf("PreferredTerms(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Earlier terms outrank later ones, matching more breaks a tie, and the
+// description and file name count as well as the name.
+func TestSortStreamsPreferredList(t *testing.T) {
+	mk := func() []Stream {
+		s := []Stream{
+			{Name: "a 720p"},
+			{Name: "b 1080p"},
+			{Name: "c", Description: "Show.S01E01.720p.[Kitsune].mkv"},
+			{Name: "d 2160p", Title: "HDR"},
+			{Name: "e"},
+			{Name: "f 1080p", Description: "Kitsune"},
+			{Name: "g 10800p"},
+		}
+		s[4].BehaviorHints.Filename = "Show.S01E01.1080p.HDR.mkv"
+		return s
+	}
+	names := func(ss []Stream) string {
+		var o []string
+		for _, s := range ss {
+			o = append(o, s.Name[:1])
+		}
+		return strings.Join(o, "")
+	}
+	for pref, want := range map[string]string{
+		"kitsune, 1080p":              "fcbeadg",
+		`"1080p HDR", 1080p, kitsune`: "efbcadg",
+		"1080*":                       "befgacd",
+		"HDR, 2160p":                  "deabcfg",
+		"nothing":                     "abcdefg",
+	} {
+		if got := names(SortStreams(mk(), pref, false)); got != want {
+			t.Errorf("%q: %s, want %s", pref, got, want)
+		}
+	}
+	// ties keep the addon's own order, past the length a plain sort keeps it
+	var many []Stream
+	for i := 0; i < 50; i++ {
+		many = append(many, Stream{Name: fmt.Sprint(i), Title: []string{"720p", "1080p"}[i%2]})
+	}
+	SortStreams(many, "1080p", true)
+	for i, s := range many {
+		if want := fmt.Sprint(i*2%50 + 1 - i/25); s.Name != want {
+			t.Fatalf("position %d is %s, want %s", i, s.Name, want)
+		}
+	}
+}
+
+// Terms are found in the shapes AIOStreams' built-in formats print, with no
+// file name to fall back on.
+func TestTermsInAddonFormats(t *testing.T) {
+	for _, c := range []struct {
+		name, desc string
+		terms      []string
+	}{
+		{"[RD+] AIOStreams 1080p\nHDR | DV", "Show.S01E01.1080p.WEB.x264-Kitsune\n💾1.2 GB 👤12", []string{"1080p", "hdr", "kitsune", "x264", "web"}},
+		{"[RD⚡] AIOStreams 1080p (Best)", "🎥 WEB-DL 🎞️ HEVC 🏷️ Kitsune\n📺 HDR10+ 🎧 DD+", []string{"1080p", "web dl", "hevc", "kitsune", "hdr10", "web*"}},
+		{"🧿1080p 🎫\nBLURAY REMUX", "🔆 DV • HDR  🔊 Atmos", []string{"1080p", "bluray remux", "dv", "hdr", "atmos"}},
+		{"1080P\u200d\u200d    ⚡\n  〈Web\u200d-\u200ddl〉\u200d     ", "▣  x265 ✦ HDR · DV  ♬ DD+\n ⛉ [RD] AIOStreams · Kitsune\n✓ ᴅᴜᴀʟ ᴀᴜᴅɪᴏ · ᴘʀɪᴠᴀᴛᴇ", []string{"1080p", "web dl", "x265", "hdr", "kitsune", "dual audio", "private"}},
+	} {
+		hay := streamWords(Stream{Name: c.name, Description: c.desc})
+		for _, raw := range c.terms {
+			if tm, ok := parseTerm(raw); !ok || !tm.in(hay) {
+				t.Errorf("%q not found in %q", raw, hay)
+			}
+		}
+		for _, raw := range []string{"720p", "cam", "kit", "1080"} {
+			if tm, ok := parseTerm(raw); ok && tm.in(hay) {
+				t.Errorf("%q wrongly found in %q", raw, hay)
+			}
+		}
+	}
 }
 
 func TestFormatHelpers(t *testing.T) {

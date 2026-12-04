@@ -329,7 +329,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		gen := a.reloadGen
 		return a, func() tea.Msg {
 			refs := store.LoadAddonRefs()
-			return addonsReloadedMsg{gen: gen, refs: refs, addons: stremio.LoadAddons(refs)}
+			return addonsReloadedMsg{gen: gen, refs: refs, addons: store.LoadAddons(refs)}
 		}
 
 	case addonsReloadedMsg:

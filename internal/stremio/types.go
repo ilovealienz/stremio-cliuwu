@@ -159,6 +159,7 @@ type Addon struct {
 	TransportURL string   `json:"transportUrl"`
 	Manifest     Manifest `json:"manifest"`
 	Err          error    `json:"-"` // set if the manifest failed to load
+	Saved        bool     `json:"-"` // didn't answer, so its last good manifest is used
 }
 
 // streamResource holds the parsed fields of a resource object declaring "stream".

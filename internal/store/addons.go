@@ -1,7 +1,11 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"stremio-cliuwu/internal/stremio"
 )
@@ -91,4 +95,36 @@ func MoveAddonRef(idx, delta int) int {
 	al.Items[idx], al.Items[j] = al.Items[j], al.Items[idx]
 	SaveAddonRefs(al)
 	return j
+}
+
+func manifestsFile() string { return filepath.Join(DataDir(), "manifests.json") }
+
+// LoadAddons fetches every enabled addon. One that's slow or can't be reached
+// loads from the last manifest it answered with, and each one that answers
+// is saved for next time.
+func LoadAddons(al stremio.AddonList) []stremio.Addon {
+	saved := map[string]stremio.Manifest{}
+	if b, err := os.ReadFile(manifestsFile()); err == nil && json.Unmarshal(b, &saved) != nil {
+		saved = map[string]stremio.Manifest{} // a damaged copy just isn't used
+	}
+	out := stremio.LoadAddonsWith(al, saved)
+
+	// removed addons are dropped, since their urls can carry keys
+	keep := map[string]stremio.Manifest{}
+	for _, r := range al.Items {
+		if m, ok := saved[r.URL]; ok {
+			keep[r.URL] = m
+		}
+	}
+	for _, a := range out {
+		if a.Err == nil && !a.Saved {
+			keep[a.TransportURL] = a.Manifest
+		}
+	}
+	old, _ := json.Marshal(saved)
+	now, _ := json.Marshal(keep)
+	if !bytes.Equal(old, now) {
+		writeJSON(manifestsFile(), keep)
+	}
+	return out
 }

@@ -89,6 +89,13 @@ func FuzzSubtitleLangs(f *testing.F) {
 			t.Fatalf("LangName(%q) = %q, then %q", lang, n, LangName(n))
 		}
 
+		for _, term := range PreferredTerms(setting) {
+			if term == "" || strings.TrimSpace(term) != term {
+				t.Fatalf("PreferredTerms(%q) gave %q", setting, term)
+			}
+		}
+		SortStreams([]Stream{{Name: lang}, {Name: setting}}, setting, false)
+
 		prefs := PreferredLangs(setting)
 		seen := map[string]bool{}
 		for _, p := range prefs {
@@ -114,5 +121,29 @@ func FuzzSubtitleLangs(f *testing.F) {
 		if len(out) != 4 {
 			t.Fatalf("merged %d, want 4", len(out))
 		}
+	})
+}
+
+// Addon text is anything at all, and terms are typed by hand.
+func FuzzMatchTerms(f *testing.F) {
+	for _, s := range []string{"🧿1080p 🎫", "〈Web\u200d-\u200ddl〉", "ᴅᴜᴀʟ ᴀᴜᴅɪᴏ", "AI.Upscale_[x265]-GROUP", `"1080p HDR", 1080p, kit*`, "\u200b\ufe0f*", "İSTANBUL"} {
+		f.Add(s, s)
+	}
+	f.Fuzz(func(t *testing.T, text, setting string) {
+		hay := matchWords(text)
+		if again := matchWords(hay); again != hay {
+			t.Fatalf("matchWords not stable: %q then %q", hay, again)
+		}
+		for _, w := range strings.Fields(hay) {
+			if tm, ok := parseTerm(w); !ok || !tm.in(hay) {
+				t.Fatalf("word %q not found in %q", w, hay)
+			}
+		}
+		for _, term := range PreferredTerms(setting) {
+			if term == "" || strings.TrimSpace(term) != term {
+				t.Fatalf("PreferredTerms(%q) gave %q", setting, term)
+			}
+		}
+		SortStreams([]Stream{{Name: text}, {Description: setting}, {Title: text}}, setting, true)
 	})
 }

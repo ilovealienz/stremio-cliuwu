@@ -151,7 +151,7 @@ func FetchAddon(manifestURL string) Addon {
 	// Valid JSON that isn't a manifest, like an addon's {"error": ...} for a
 	// bad key, would otherwise load as an addon that offers nothing.
 	if m := a.Manifest; m.ID == "" && m.Name == "" && len(m.Resources) == 0 && len(m.Catalogs) == 0 {
-		a.Err = errors.New("not an addon manifest")
+		a.Err = errNotManifest
 		return a
 	}
 	if a.Manifest.Name == "" {
@@ -160,10 +160,29 @@ func FetchAddon(manifestURL string) Addon {
 	return a
 }
 
+var errNotManifest = errors.New("not an addon manifest")
+
+// unreachable is whether a manifest failed in a way that can pass: slow, down,
+// rate limited or not reachable, rather than answering that the url or key is
+// wrong.
+func unreachable(err error) bool {
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he.Code >= 500 || he.Code == 408 || he.Code == 429
+	}
+	return err != nil && !errors.Is(err, errNotManifest)
+}
+
 // LoadAddons fetches every enabled manifest concurrently, preserving the
 // configured order. Failed addons come back with Err set rather than being
 // dropped, so the addons screen can show you what's broken.
-func LoadAddons(al AddonList) []Addon {
+func LoadAddons(al AddonList) []Addon { return LoadAddonsWith(al, nil) }
+
+// LoadAddonsWith is LoadAddons, using an addon's saved manifest when it can't
+// be reached. This is how the Stremio app keeps addons: a self-hosted
+// aggregator that's slow on its first request after idling still loads, and
+// that request is what wakes it.
+func LoadAddonsWith(al AddonList, saved map[string]Manifest) []Addon {
 	var enabled []AddonRef
 	for _, r := range al.Items {
 		if !r.Disabled {
@@ -176,7 +195,11 @@ func LoadAddons(al AddonList) []Addon {
 		wg.Add(1)
 		go func(i int, r AddonRef) {
 			defer wg.Done()
-			out[i] = FetchAddon(r.URL)
+			a := FetchAddon(r.URL)
+			if m, ok := saved[r.URL]; ok && unreachable(a.Err) {
+				a = Addon{TransportURL: r.URL, Manifest: m, Saved: true}
+			}
+			out[i] = a
 		}(i, r)
 	}
 	wg.Wait()

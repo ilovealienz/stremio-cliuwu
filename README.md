@@ -68,8 +68,8 @@ Addon order matters — stream results are grouped in the order listed, so put
 your favourite on top with `J` / `K`.
 
 > Addon URLs often have your debrid API key baked into them, so treat
-> `addons.json` like a password file. The app blurs the key when it shows a URL
-> and writes the file `0600`.
+> `addons.json` and `manifests.json` like password files. The app blurs the key
+> when it shows a URL and writes both files `0600`.
 
 ## Getting around
 
@@ -185,6 +185,7 @@ Everything is in `%APPDATA%\stremio-cliuwu\` on Windows.
 |---|---|
 | `~/.config/stremio-cliuwu/config.json` | mpv path, quality, downloads, appearance |
 | `~/.local/share/stremio-cliuwu/addons.json` | your addon URLs |
+| `~/.local/share/stremio-cliuwu/manifests.json` | each addon's last manifest, for when it's slow to answer |
 | `~/.local/share/stremio-cliuwu/favourites.json` | |
 | `~/.local/state/stremio-cliuwu/history.json` | positions and watched state |
 | `~/.local/state/stremio-cliuwu/downloads.json` | |

@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "mpv_path": "",
   "preferred_quality": "",
   "subtitle_lang": "eng, en, English",
@@ -12,6 +12,7 @@
   "close_mpv_on_exit": false,
   "cached_first": false,
   "retry_loads": true,
+  "update_checks": true,
   "accent": "blue",
   "auto_info": true,
   "posters": true,
