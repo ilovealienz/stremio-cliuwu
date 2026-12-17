@@ -32,7 +32,8 @@ function Install-StremioCliuwu {
 
     $dir = $env:STREMIO_CLIUWU_INSTALL_DIR
     if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA "Programs\$name" }
-    if (-not [IO.Path]::IsPathRooted($dir)) { throw "the install folder must be a full path, not $dir" }
+    # IsPathRooted lets C:foo and \foo through.
+    if ($dir -notmatch '^([A-Za-z]:[\\/]|\\\\)') { throw "the install folder must be a full path, not $dir" }
     $dir = [IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
     $exe = Join-Path $dir "$name.exe"
     $null = New-Item -ItemType Directory -Force -Path $dir
@@ -121,7 +122,7 @@ function Install-StremioCliuwu {
         if (Get-Command mpv, mpvnet -CommandType Application -ErrorAction SilentlyContinue) { return $true }
         foreach ($base in $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) {
             if (-not $base) { continue }
-            foreach ($p in 'mpv\mpv.exe', 'mpv.net\mpvnet.exe') {
+            foreach ($p in 'mpv\mpv.exe', 'MPV Player\mpv.exe', 'mpv.net\mpvnet.exe') {
                 if (Test-Path -LiteralPath (Join-Path $base $p)) { return $true }
             }
         }

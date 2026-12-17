@@ -56,6 +56,7 @@ func DetectMpv() string {
 			}
 			candidates = append(candidates,
 				filepath.Join(base, "mpv", "mpv.exe"),
+				filepath.Join(base, "MPV Player", "mpv.exe"), // winget's shinchiro.mpv
 				filepath.Join(base, "mpv.net", "mpvnet.exe"),
 			)
 		}

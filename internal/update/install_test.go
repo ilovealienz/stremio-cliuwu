@@ -109,6 +109,7 @@ func TestInstall(t *testing.T) {
 	if fi, _ := os.Stat(f.exe); runtime.GOOS != "windows" && fi.Mode().Perm() != 0750 {
 		t.Fatalf("mode %v, want the old file's 0750", fi.Mode().Perm())
 	}
+	RemoveOld() // the .old a real Windows run leaves
 	f.noLeftovers(t)
 	if got := check(); got.State != Installed || got.Latest != "v0.7.0" {
 		t.Fatalf("settings would show %+v", got)

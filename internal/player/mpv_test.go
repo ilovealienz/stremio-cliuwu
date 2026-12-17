@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -193,6 +194,9 @@ func TestRealMpvKindCommand(t *testing.T) {
 // Without a runtime dir (always so on macOS) the socket goes in the app's own
 // state folder, not a shared /tmp, and that folder is made if it's missing.
 func TestRealMpvSocketWithoutRuntimeDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a named pipe on Windows")
+	}
 	p := realMpv(t)
 	t.Setenv("XDG_RUNTIME_DIR", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))

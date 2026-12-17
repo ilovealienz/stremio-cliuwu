@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"os/exec"
@@ -39,7 +40,10 @@ import (
 // which would then be sent our stream links, debrid keys and all.
 func socketPath() string {
 	if runtime.GOOS == "windows" {
-		return `\\.\pipe\stremio-cliuwu-` + os.Getenv("USERNAME")
+		// Keyed to the state folder so test packages don't share one pipe.
+		h := fnv.New32a()
+		h.Write([]byte(strings.ToLower(store.StateDir())))
+		return fmt.Sprintf(`\\.\pipe\stremio-cliuwu-%s-%08x`, os.Getenv("USERNAME"), h.Sum32())
 	}
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(dir) {
 		return filepath.Join(dir, "stremio-cliuwu.sock")

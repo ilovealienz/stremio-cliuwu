@@ -64,7 +64,7 @@ func parseArgs(args []string) (ui.Options, bool) {
 			if strings.HasPrefix(a, "-") {
 				fmt.Fprintf(os.Stderr, "unknown option %q\n\n", a)
 				usage()
-				return o, false
+				os.Exit(2)
 			}
 			words = append(words, a)
 		}
