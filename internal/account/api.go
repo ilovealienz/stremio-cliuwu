@@ -1,0 +1,245 @@
+// Package account signs in to a Stremio account and sends watch progress to
+// it, so playback here shows on the Stremio website and apps.
+package account
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"stremio-cliuwu/internal/stremio"
+)
+
+var (
+	apiURL  = "https://api.strem.io/api/"
+	linkURL = "https://link.stremio.com/api/v2/"
+)
+
+// ErrSession is the API saying the key no longer works.
+var ErrSession = errors.New("stremio sign-in expired, sign in again")
+
+type apiError struct {
+	Message string `json:"message"`
+	Code    int    `json:"code"`
+}
+
+func (e *apiError) Error() string {
+	if e.Message != "" {
+		return "stremio: " + strings.ToLower(e.Message)
+	}
+	return fmt.Sprintf("stremio: error %d", e.Code)
+}
+
+// codePending is link read's answer until the code is approved, and also
+// for an expired one.
+const codePending = 101
+
+func do(req *http.Request, out any) error {
+	req.Header.Set("Accept", "application/json")
+	r, err := stremio.HTTPClient.Do(req)
+	if err != nil {
+		return stremio.CleanErr(err)
+	}
+	defer r.Body.Close()
+	var env struct {
+		Result json.RawMessage `json:"result"`
+		Error  *apiError       `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&env); err != nil {
+		if r.StatusCode >= 400 {
+			return &stremio.HTTPError{Code: r.StatusCode}
+		}
+		return fmt.Errorf("stremio: %w", err)
+	}
+	if env.Error != nil {
+		if env.Error.Code == 1 {
+			return ErrSession
+		}
+		return env.Error
+	}
+	if r.StatusCode >= 400 {
+		return &stremio.HTTPError{Code: r.StatusCode}
+	}
+	if out == nil || len(env.Result) == 0 {
+		return nil
+	}
+	return json.Unmarshal(env.Result, out)
+}
+
+func post(method string, body, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", apiURL+method, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return do(req, out)
+}
+
+// Link is a code to approve in a browser signed in to stremio.com.
+type Link struct {
+	Code    string
+	URL     string
+	Expires time.Time
+}
+
+// Codes stop working five minutes after they're made.
+const linkLife = 5 * time.Minute
+
+var codeRe = regexp.MustCompile(`^[A-Za-z0-9]{1,32}$`)
+
+func NewLink() (Link, error) {
+	req, err := http.NewRequest("GET", linkURL+"create?type=Create", nil)
+	if err != nil {
+		return Link{}, err
+	}
+	var res struct {
+		Code string `json:"code"`
+		Link string `json:"link"`
+	}
+	if err := do(req, &res); err != nil {
+		return Link{}, err
+	}
+	if !codeRe.MatchString(res.Code) || !strings.HasPrefix(res.Link, "https://") {
+		return Link{}, errors.New("stremio: bad link code")
+	}
+	return Link{Code: res.Code, URL: res.Link, Expires: time.Now().Add(linkLife - 10*time.Second)}, nil
+}
+
+// ReadLink returns the key once the code is approved, "" while it isn't.
+func ReadLink(code string) (string, error) {
+	req, err := http.NewRequest("GET", linkURL+"read?type=Read&code="+url.QueryEscape(code), nil)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		AuthKey string `json:"authKey"`
+	}
+	err = do(req, &res)
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Code == codePending {
+		return "", nil
+	}
+	return res.AuthKey, err
+}
+
+type user struct {
+	ID    string `json:"_id"`
+	Email string `json:"email"`
+}
+
+// Login signs in with email and password. The password isn't kept.
+func Login(email, password string) (Session, error) {
+	var res struct {
+		AuthKey string `json:"authKey"`
+		User    user   `json:"user"`
+	}
+	err := post("login", map[string]any{"type": "Login", "email": email, "password": password, "facebook": false}, &res)
+	if err != nil {
+		return Session{}, err
+	}
+	if res.AuthKey == "" {
+		return Session{}, errors.New("stremio: no key in the answer")
+	}
+	if res.User.Email != "" {
+		email = res.User.Email
+	}
+	return Session{Key: res.AuthKey, Email: email}, nil
+}
+
+// Email looks up the account a key belongs to.
+func Email(key string) (string, error) {
+	var raw json.RawMessage
+	if err := post("getUser", map[string]any{"type": "GetUser", "authKey": key}, &raw); err != nil {
+		return "", err
+	}
+	var u struct {
+		user
+		User user `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return "", err
+	}
+	if u.Email == "" {
+		return u.User.Email, nil
+	}
+	return u.Email, nil
+}
+
+func logout(key string) error {
+	return post("logout", map[string]any{"type": "Logout", "authKey": key}, nil)
+}
+
+// getItem is the account's library item for id, nil if it has none.
+func getItem(key, id string) ([]byte, error) {
+	var items []json.RawMessage
+	err := post("datastoreGet", map[string]any{
+		"authKey": key, "collection": "libraryItem", "ids": []string{id}, "all": false,
+	}, &items)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		var head struct {
+			ID string `json:"_id"`
+		}
+		if json.Unmarshal(it, &head) == nil && head.ID == id {
+			return it, nil
+		}
+	}
+	return nil, nil
+}
+
+func putItem(key string, item json.RawMessage) error {
+	return putItems(key, []json.RawMessage{item})
+}
+
+// batch is how many items go in one datastore call.
+const batch = 100
+
+// metaRows is every item on the account, by id, with when it last changed
+// in milliseconds.
+func metaRows(key string) (map[string]int64, error) {
+	var rows [][2]json.RawMessage
+	if err := post("datastoreMeta", map[string]any{"authKey": key, "collection": "libraryItem"}, &rows); err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		var id string
+		var ms int64
+		if json.Unmarshal(r[0], &id) == nil && id != "" {
+			json.Unmarshal(r[1], &ms)
+			out[id] = ms
+		}
+	}
+	return out, nil
+}
+
+func getItems(key string, ids []string) ([]json.RawMessage, error) {
+	var items []json.RawMessage
+	err := post("datastoreGet", map[string]any{
+		"authKey": key, "collection": "libraryItem", "ids": ids, "all": false,
+	}, &items)
+	return items, err
+}
+
+func putItems(key string, items []json.RawMessage) error {
+	err := post("datastorePut", map[string]any{
+		"authKey": key, "collection": "libraryItem", "changes": items,
+	}, nil)
+	if err == nil {
+		sent(items)
+	}
+	return err
+}

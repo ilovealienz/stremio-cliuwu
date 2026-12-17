@@ -86,7 +86,7 @@ func TestErrorClipKeepsResumePoint(t *testing.T) {
 	}
 
 	// Every way out: the save points that used to write the clip's position.
-	record(p.now, p.State())
+	record(p.now, p.State(), true)
 	p.Shutdown()
 	p.onEndFile("quit")
 	p.gone()

@@ -68,6 +68,28 @@ type showState struct {
 
 	// Keyed "season:episode". Movies use "0:0".
 	Eps map[string]*epState `json:"eps,omitempty"`
+
+	// The Stremio account's watched episodes, kept as it sent them until
+	// the episode list is loaded to read them, and when it sent them.
+	RemoteBits string `json:"rb,omitempty"`
+	RemoteAt   int64  `json:"ra,omitempty"`
+
+	// Fields of other account items, as an anime the account has under its
+	// imdb and its kitsu ids.
+	More []remoteField `json:"rm,omitempty"`
+
+	// The account it was synced with, for keeping accounts apart on a
+	// shared device. "" for one watched while signed out.
+	Acc string `json:"acc,omitempty"`
+
+	// Other account items taken into this title, such as an anime's imdb
+	// twin, for deleting it everywhere.
+	Also []string `json:"also,omitempty"`
+}
+
+type remoteField struct {
+	F  string `json:"f"`
+	At int64  `json:"a"`
 }
 
 // recentEntry is one line of the history screen.
@@ -102,6 +124,11 @@ type historyFile struct {
 	Version int                   `json:"version"`
 	Shows   map[string]*showState `json:"shows"`
 	Recent  []recentEntry         `json:"recent"`
+
+	// When titles ("id") and episodes ("id s:e") were deleted, and when it
+	// was all cleared, so a pull doesn't bring back what is older.
+	Gone    map[string]int64 `json:"gone,omitempty"`
+	Cleared int64            `json:"cleared,omitempty"`
 }
 
 // ── In-memory store ───────────────────────────────────────────────────────────
@@ -196,8 +223,10 @@ func (h *historyStore) reindex() {
 func (h *historyStore) show(id string, m stremio.Meta) *showState {
 	sh, ok := h.data.Shows[id]
 	if !ok {
-		sh = &showState{Eps: map[string]*epState{}}
+		sh = &showState{Eps: map[string]*epState{}, Acc: curOwner()}
 		h.data.Shows[id] = sh
+	} else if sh.Acc != "" && sh.Acc != curOwner() {
+		sh.Acc = mixed
 	}
 	if sh.Eps == nil {
 		sh.Eps = map[string]*epState{}
@@ -314,7 +343,7 @@ func EpisodeStates(showID string) map[[2]int]EpState {
 	hist.load()
 
 	out := map[[2]int]EpState{}
-	sh, ok := hist.data.Shows[showID]
+	sh, ok := hist.data.Shows[hist.alias(showID)]
 	if !ok {
 		return out
 	}
@@ -346,7 +375,7 @@ func GetPositionByEpisode(showID string, season, episode int) (pos, duration flo
 	defer hist.mu.Unlock()
 	hist.load()
 
-	if e := hist.ep(showID, epKey(season, episode)); e != nil {
+	if e := hist.ep(hist.alias(showID), epKey(season, episode)); e != nil {
 		return e.P, e.D, e.W
 	}
 	return 0, 0, false
@@ -358,8 +387,15 @@ func GetPositionByEpisode(showID string, season, episode int) (pos, duration flo
 // signature for callers; the recent list has its own bound.
 func AddHistory(e HistoryEntry, maxEntries int) {
 	hist.mu.Lock()
-	defer hist.mu.Unlock()
 	hist.load()
+	if id := hist.alias(e.ID); id != e.ID {
+		// Opened by its imdb id, but kept here as the anime it plays as.
+		e.ID, e.Source, e.Base = id, "", ""
+	}
+	if tt := hist.fold(e.ID, e.VideoID); tt != "" {
+		defer renameFav(tt, e.ID) // after the unlock below
+	}
+	defer hist.mu.Unlock()
 
 	sh := hist.show(e.ID, stremio.Meta{Name: e.Name, Type: e.Type, Source: e.Source, Year: e.Year, Base: e.Base})
 	now := time.Now().Unix()
@@ -436,6 +472,9 @@ func SetWatchedByEpisode(e HistoryEntry, watched bool) {
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
 	hist.load()
+	if id := hist.alias(e.ID); id != e.ID {
+		e.ID, e.Source, e.Base = id, "", ""
+	}
 
 	sh := hist.show(e.ID, stremio.Meta{Name: e.Name, Type: e.Type, Source: e.Source, Year: e.Year, Base: e.Base})
 	key := epKey(e.Season, e.Episode)
@@ -487,6 +526,9 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 	defer hist.mu.Unlock()
 	hist.load()
 
+	if id := hist.alias(show.ID); id != show.ID {
+		show = stremio.Meta{ID: id}
+	}
 	sh := hist.show(show.ID, show)
 	now := time.Now().Unix()
 
@@ -628,6 +670,7 @@ func ClearShow(id string) {
 	hist.load()
 
 	delete(hist.data.Shows, id)
+	hist.gone(id, time.Now().Unix())
 
 	kept := hist.data.Recent[:0]
 	for _, r := range hist.data.Recent {
@@ -675,6 +718,7 @@ func ClearHistoryEntry(e HistoryEntry) {
 
 	r := hist.data.Recent[idx]
 	hist.data.Recent = append(hist.data.Recent[:idx], hist.data.Recent[idx+1:]...)
+	hist.gone(r.ShowID+" "+epKey(r.Season, r.Episode), time.Now().Unix())
 
 	if sh, ok := hist.data.Shows[r.ShowID]; ok {
 		delete(sh.Eps, epKey(r.Season, r.Episode))
@@ -702,9 +746,30 @@ func ClearAllHistory() {
 	defer hist.mu.Unlock()
 	hist.load()
 
-	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}}
+	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Cleared: time.Now().Unix()}
 	hist.byVideo = map[string]epRef{}
 	hist.touch()
+}
+
+// goneFor is how long a delete is remembered: Stremio stops syncing removed
+// items after a year too.
+const goneFor = 365 * 24 * 3600
+
+func (h *historyStore) gone(key string, at int64) {
+	if h.data.Gone == nil {
+		h.data.Gone = map[string]int64{}
+	}
+	for k, t := range h.data.Gone {
+		if at-t > goneFor {
+			delete(h.data.Gone, k)
+		}
+	}
+	h.data.Gone[key] = at
+}
+
+// deleted reports whether key was deleted here at or after at.
+func (h *historyStore) deleted(key string, at int64) bool {
+	return at <= h.data.Cleared || at <= h.data.Gone[key]
 }
 
 // ── Continue watching ─────────────────────────────────────────────────────────

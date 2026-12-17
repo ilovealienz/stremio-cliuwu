@@ -18,6 +18,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/store"
 	"stremio-cliuwu/internal/stremio"
@@ -90,12 +91,13 @@ func isErrorClip(req *PlayRequest, dur float64) bool {
 }
 
 // record saves progress for req, unless there's nothing to save or the file
-// is a status clip.
-func record(req *PlayRequest, st State) {
+// is a status clip. final is a stop or a switch to another file.
+func record(req *PlayRequest, st State, final bool) {
 	if req == nil || st.Duration <= 0 || st.Pos <= 0 || isErrorClip(req, st.Duration) {
 		return
 	}
 	store.UpdatePosition(req.VideoID, st.Pos, st.Duration)
+	account.Progress(req.track, st.Pos, st.Duration, final)
 }
 
 // How far before the end to look ahead is worked out from the runtime — see
@@ -149,6 +151,8 @@ type PlayRequest struct {
 	// Load the link once more if it fails or turns out to be a status clip.
 	// A debrid link can fail once and work the second time.
 	Retry bool
+
+	track account.Track // set by play
 
 	// How the stream was picked, so autoplay can pick the next one the same way.
 	BingeGroup string
@@ -492,7 +496,7 @@ func (p *Player) gone() {
 	p.queued = nil
 	p.mu.Unlock()
 
-	record(now, st)
+	record(now, st, true)
 	p.emit(StateMsg{})
 }
 
@@ -673,6 +677,7 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 		p.mu.Unlock()
 		return
 	}
+	paused := false
 	switch name {
 	case "time-pos":
 		if f, ok := data.(float64); ok {
@@ -683,7 +688,9 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 			p.state.Duration = f
 		}
 	case "pause":
-		p.state.Paused, _ = data.(bool)
+		b, _ := data.(bool)
+		paused = b && !p.state.Paused
+		p.state.Paused = b
 	case "paused-for-cache":
 		p.state.Buffering, _ = data.(bool)
 	case "media-title":
@@ -741,7 +748,10 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 	}
 	p.sendKindCommand(kindCmd)
 	if save {
-		go record(now, st)
+		go record(now, st, false)
+	}
+	if paused && now != nil {
+		account.Paused(now.track)
 	}
 	if prefetch && now != nil {
 		p.emit(PrefetchNextMsg{Prev: *now})
@@ -902,13 +912,14 @@ func (p *Player) onEndFile(reason string) {
 	case "eof":
 		// mpv also reports a dropped connection as the end of the file.
 		if st.Duration <= 0 || !skipped && !store.IsWatchedAt(st.Pos, st.Duration) {
-			record(now, st)
+			record(now, st, true)
 			p.endEarly(*now, st.Pos)
 			return
 		}
 
 		// Watched in full — pin it at 100% so history is unambiguous.
 		store.UpdatePosition(now.VideoID, st.Duration, st.Duration)
+		account.Finished(now.track, st.Duration)
 
 		// A queued stream beats everything: you've already chosen, so don't
 		// open a picker or announce anything, just play it. Off the read loop,
@@ -958,7 +969,7 @@ func (p *Player) onEndFile(reason string) {
 		p.emit(StateMsg{State: p.State()})
 		return
 	default:
-		record(now, st)
+		record(now, st, true)
 	}
 
 	p.mu.Lock()
@@ -1043,6 +1054,7 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 	p.queued = nil // choosing something now supersedes whatever was lined up
 	p.noAuto = false
 	p.ended = false
+	req.track = account.TrackFor(req.Entry.ID, req.Entry.Name, req.MediaType, req.VideoID, req.Queue)
 	p.now = &req
 	p.seekTo = req.Resume
 	p.state = State{
@@ -1058,7 +1070,7 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 	st := p.state
 	p.mu.Unlock()
 
-	record(prev, prevSt)
+	record(prev, prevSt, true)
 
 	// Set before the load so mpv has it for the first frame. It is a global
 	// property rather than a per-file one, so it survives the loadfile.
@@ -1088,7 +1100,7 @@ func (p *Player) Stop() tea.Cmd {
 		p.state = State{Alive: st.Alive}
 		p.mu.Unlock()
 
-		record(now, st)
+		record(now, st, true)
 		p.command("quit")
 		return StateMsg{}
 	}
@@ -1105,5 +1117,5 @@ func (p *Player) Shutdown() {
 	p.mu.Lock()
 	now, st := p.now, p.state
 	p.mu.Unlock()
-	record(now, st)
+	record(now, st, true)
 }

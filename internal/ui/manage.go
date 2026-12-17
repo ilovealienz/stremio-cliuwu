@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
@@ -84,6 +86,7 @@ func (s *favsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		case "d":
 			if i := s.list.Selected(); i >= 0 {
 				name := s.favs[i].Name
+				libraryPush(s.favs[i], false)
 				store.RemoveFav(i)
 				s.rebuild()
 				return s, toast("removed " + name)
@@ -223,31 +226,48 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					return s, nil
 				}
 				sh := s.shows[i]
-				return s, push(newDestructive("remove title",
-					fmt.Sprintf("remove %s and all %d of its entries?", sh.Name, sh.Episodes),
-					"remove",
+				return s, s.remove("remove title",
+					fmt.Sprintf("remove %s and all %d of its entries?", sh.Name, sh.Episodes), true,
 					func() tea.Cmd {
 						store.ClearShow(sh.ID)
 						store.InvalidateInProgress()
 						s.rebuild()
 						return toast("removed " + sh.Name)
-					}))
+					},
+					func() { account.Wipe(account.Track{ShowID: sh.ID, VideoID: sh.ID, Name: sh.Name, Type: sh.Type}) })
 			}
 
 			if i >= len(s.entries) {
 				return s, nil
 			}
-			store.ClearHistoryEntry(s.entries[i])
-			store.InvalidateInProgress()
-			s.rebuild()
-			return s, toast("removed")
-		case "D":
-			return s, push(newDestructive("clear history", "clear the entire watch history?", "clear",
+			e := s.entries[i]
+			return s, s.remove("remove", "remove "+entryLabel(e)+"?", false,
 				func() tea.Cmd {
-					store.ClearAllHistory()
+					store.ClearHistoryEntry(e)
+					store.InvalidateInProgress()
 					s.rebuild()
-					return toast("history cleared")
-				}))
+					return toast("removed")
+				},
+				func() { forgetEpisode(e, ctx.addons) })
+		case "D":
+			clear := func() tea.Cmd {
+				store.ClearAllHistory()
+				s.rebuild()
+				return toast("history cleared")
+			}
+			if !accountOn() {
+				return s, push(newDestructive("clear history", "clear the entire watch history?", "clear", clear))
+			}
+			return s, push(newPick("clear history", "clear the entire watch history?",
+				pickOption{label: "on this device", do: clear},
+				pickOption{label: "on this device and your stremio account", wait: accountWait, do: func() tea.Cmd {
+					return tea.Batch(clear(), func() tea.Msg {
+						if err := account.WipeAll(); err != nil {
+							return toastMsg{text: "stremio: " + err.Error(), isErr: true}
+						}
+						return toastMsg{text: "cleared on stremio too"}
+					})
+				}}))
 		case "esc", "backspace":
 			return s, pop()
 		case "q":
@@ -258,6 +278,57 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 }
 
 func (s *historyScreen) View() string { return s.list.View() }
+
+// accountWait holds back a delete on the stremio account, which can't be undone.
+const accountWait = 5 * time.Second
+
+func accountOn() bool { return account.Current().Key != "" && !account.Expired() }
+
+// remove deletes from history here, and on the account as the setting says.
+// confirm asks first even when there is no account to ask about.
+func (s *historyScreen) remove(title, question string, confirm bool, local func() tea.Cmd, remote func()) tea.Cmd {
+	both := func() tea.Cmd { remote(); return local() }
+	mode := ctx.cfg.AccountDeletes
+	switch {
+	case !accountOn() || mode == "never":
+		if confirm {
+			return push(newDestructive(title, question, "remove", local))
+		}
+		return local()
+	case mode == "always":
+		if confirm {
+			return push(newDestructive(title, question+" (on stremio too)", "remove", both))
+		}
+		return both()
+	}
+	return push(newPick(title, question,
+		pickOption{label: "on this device", do: local},
+		pickOption{label: "on this device and stremio", wait: accountWait, do: both}))
+}
+
+// entryLabel names a history row: a film by its name, an episode with its number.
+func entryLabel(e store.HistoryEntry) string {
+	if e.Episode > 0 {
+		return e.Name + " " + stremio.FmtEp(e.Season, e.Episode, e.VideoID)
+	}
+	return e.Name
+}
+
+// forgetEpisode sends an episode's history delete. The account's watched list
+// needs the whole episode list, so that is fetched first.
+func forgetEpisode(e store.HistoryEntry, addons []stremio.Addon) {
+	if e.Season <= 0 && e.Episode <= 0 {
+		account.Forget(account.Track{ShowID: e.ID, VideoID: e.ID, Name: e.Name, Type: e.Type}, nil)
+		return
+	}
+	if e.VideoID == "" {
+		return
+	}
+	go func() {
+		sm := stremio.GetSeriesMeta(addons, stremio.Meta{ID: e.ID, Type: e.Type, Name: e.Name, Source: e.Source, Year: e.Year, Base: e.Base})
+		account.Forget(account.Track{ShowID: e.ID, VideoID: e.VideoID, Name: e.Name, Type: e.Type, Videos: sm.Videos}, []string{e.VideoID})
+	}()
+}
 
 // ── Addons ────────────────────────────────────────────────────────────────────
 
@@ -450,6 +521,8 @@ type settingsScreen struct {
 	list   listModel
 	rows   []settingRow
 	update update.Info
+
+	signedIn, built bool // the account rows last drawn were for a signed-in account
 }
 
 // installing is set while an update downloads, so leaving and reopening
@@ -536,9 +609,40 @@ func (s *settingsScreen) save() tea.Cmd {
 	ctx.cfg.SetDefaults()
 	store.SaveConfig(*ctx.cfg)
 	ctx.player.SetConfig(*ctx.cfg)
+	account.SetManual(ctx.cfg.AccountManual)
+	store.AnimeApart.Store(ctx.cfg.AnimeApart)
+	account.Kitsu.Store(ctx.cfg.AccountKitsu)
 	store.InvalidateInProgress()
 	s.rebuild()
 	return toast("saved")
+}
+
+func accountBadge() string {
+	switch sess := account.Current(); {
+	case sess.Key == "":
+		return grey("signed out")
+	case account.Expired():
+		return bad("expired")
+	default:
+		return good(sess.Email)
+	}
+}
+
+func deletesBadge(v string) string {
+	if v == "" {
+		return "ask"
+	}
+	return v
+}
+
+func nextDeletes(v string) string {
+	switch v {
+	case "":
+		return "always"
+	case "always":
+		return "never"
+	}
+	return ""
 }
 
 // aria2Badge is the aria2c setting, flagging it when aria2c is missing.
@@ -586,6 +690,50 @@ func (s *settingsScreen) rebuild() {
 	c := *ctx.cfg
 
 	s.rows = []settingRow{
+		{head: "stremio account"},
+	}
+	if account.Current().Key == "" {
+		s.rows = append(s.rows, settingRow{label: "sign in", sub: "what you play here shows on stremio", badge: accountBadge(),
+			act: func() tea.Cmd { return push(newAccountScreen()) }})
+	} else {
+		sync := ""
+		if syncing.Load() {
+			sync = grey("syncing…")
+		}
+		s.rows = append(s.rows,
+			settingRow{label: "account", sub: "what you play here shows on stremio", badge: accountBadge(),
+				act: func() tea.Cmd { return nil }},
+			settingRow{label: "sync now", sub: "send what changed here and fetch what changed there", badge: sync,
+				act: func() tea.Cmd { cmd := startSync(); s.rebuild(); return cmd }},
+			settingRow{label: "sign out", sub: "of " + account.Current().Email + " on this device",
+				act: func() tea.Cmd {
+					return push(newDestructive("sign out", "sign out of "+account.Current().Email+"?", "sign out", signOut))
+				}})
+	}
+	s.rows = append(s.rows, []settingRow{
+		{label: "auto sync", sub: "off: nothing goes to or from stremio until you sync now",
+			badge: onOff(!c.AccountManual), act: func() tea.Cmd {
+				ctx.cfg.AccountManual = !ctx.cfg.AccountManual
+				return s.save()
+			}},
+		{label: "anime on stremio", sub: "kitsu: under kitsu ids, which stremio shows with the anime kitsu addon",
+			badge: imdbKitsu(c.AccountKitsu), act: func() tea.Cmd {
+				ctx.cfg.AccountKitsu = !ctx.cfg.AccountKitsu
+				return s.save()
+			}},
+		{label: "anime titles", sub: "two: an anime and its imdb show are kept apart here",
+			badge: oneTwo(c.AnimeApart), act: func() tea.Cmd {
+				ctx.cfg.AnimeApart = !ctx.cfg.AnimeApart
+				return s.save()
+			}},
+		{label: "history deletes", sub: "whether deleting history here also deletes it on stremio",
+			badge: deletesBadge(c.AccountDeletes), act: func() tea.Cmd {
+				ctx.cfg.AccountDeletes = nextDeletes(ctx.cfg.AccountDeletes)
+				return s.save()
+			}},
+	}...)
+	s.rows = append(s.rows, []settingRow{
+		{head: ""},
 		{head: "playback"},
 		{label: "subtitle language", sub: "preferred track, and where S opens",
 			badge: orDash(c.SubtitleLang), act: func() tea.Cmd {
@@ -826,7 +974,7 @@ func (s *settingsScreen) rebuild() {
 				poster.Gen++ // redraw through whichever path now applies
 				return s.save()
 			}},
-	}
+	}...)
 
 	items := make([]Item, len(s.rows))
 	for i, r := range s.rows {
@@ -837,6 +985,14 @@ func (s *settingsScreen) rebuild() {
 		items[i] = Item{Label: bold(r.label), Sub: r.sub, Badge: r.badge}
 	}
 	s.list.SetItems(items)
+	// Signing in or out changes the account rows: the cursor goes to the first.
+	if in := account.Current().Key != ""; in != s.signedIn {
+		if s.built {
+			s.list.Focus(1)
+		}
+		s.signedIn = in
+	}
+	s.built = true
 }
 
 func (s *settingsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
@@ -913,4 +1069,18 @@ func (s *settingsScreen) View() string {
 		out += "\n  " + line
 	}
 	return out
+}
+
+func oneTwo(two bool) string {
+	if two {
+		return "two"
+	}
+	return "one"
+}
+
+func imdbKitsu(kitsu bool) string {
+	if kitsu {
+		return "kitsu"
+	}
+	return "imdb"
 }

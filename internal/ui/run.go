@@ -13,6 +13,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
@@ -117,13 +118,31 @@ func Run(opts Options) {
 	// LoadAddons waits for every one of them, and the http client allows
 	// fifteen seconds — so a single unresponsive addon held the whole launch.
 	// This is a background goroutine, which is what Send is for.
-	go func() { prog.Send(addonsReadyMsg{Addons: store.LoadAddons(refs)}) }()
+	loaded := make(chan struct{})
+	go func() {
+		a := store.LoadAddons(refs)
+		metaAddons.Store(&a)
+		close(loaded)
+		prog.Send(addonsReadyMsg{Addons: a})
+	}()
 
 	// Index only — no folder walk at startup. R on the downloads screen
 	// rescans when the index and the disk have drifted apart.
 	downloader.Load()
 
 	store.WarmHistory()
+	account.Load()
+	account.SetManual(cfg.AccountManual)
+	store.AnimeApart.Store(cfg.AnimeApart)
+	account.Kitsu.Store(cfg.AccountKitsu)
+	account.Episodes = animeEpisodes
+	account.Notify = func(text string) { go prog.Send(toastMsg{text: text, isErr: true}) }
+	go func() {
+		<-loaded // kitsu episodes are read with the anime addon
+		if n, _ := account.Pull(true); n > 0 {
+			prog.Send(pulledMsg{})
+		}
+	}()
 
 	corrupt := func(name string) {
 		go prog.Send(toastMsg{text: "couldn't read a file, moved it to " + name, isErr: true})
@@ -152,6 +171,7 @@ func Run(opts Options) {
 				pl.Shutdown()
 			}
 			store.FlushHistory() // debounced writes mean the last few seconds are still in memory
+			account.Flush(2 * time.Second)
 		})
 	}
 	defer cleanup()

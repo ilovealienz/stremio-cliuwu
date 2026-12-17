@@ -1,6 +1,13 @@
 package store
 
-import "time"
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
+// favMu keeps a pull and a key press from saving over each other.
+var favMu sync.Mutex
 
 func LoadFavs() FavouriteList {
 	var fl FavouriteList
@@ -20,6 +27,8 @@ func saveFavs(fl FavouriteList) {
 // Keyed on id and season together: a season is favourited separately from its
 // show, so pressing f on season 3 should not clear the show itself.
 func ToggleFav(f Favourite) bool {
+	favMu.Lock()
+	defer favMu.Unlock()
 	fl := LoadFavs()
 	for i, ex := range fl.Items {
 		if ex.ID == f.ID && ex.Season == f.Season {
@@ -29,18 +38,64 @@ func ToggleFav(f Favourite) bool {
 		}
 	}
 
-	f.Added = time.Now().Format("2006-01-02")
+	f.Added, f.Acc = time.Now().Format("2006-01-02"), curOwner()
 	fl.Items = append(fl.Items, f)
 	saveFavs(fl)
 	return true
 }
 
 func RemoveFav(idx int) {
+	favMu.Lock()
+	defer favMu.Unlock()
 	fl := LoadFavs()
 	if idx < 0 || idx >= len(fl.Items) {
 		return
 	}
 	fl.Items = append(fl.Items[:idx], fl.Items[idx+1:]...)
+	saveFavs(fl)
+}
+
+// SyncFavs follows the account's Library: whole titles in add become
+// favourites, ids in drop stop being. Season favourites stay as they are.
+// It reports how many changed.
+func SyncFavs(add []Favourite, drop []string) int {
+	favMu.Lock()
+	defer favMu.Unlock()
+	fl := LoadFavs()
+	n := len(fl.Items)
+	fl.Items = slices.DeleteFunc(fl.Items, func(f Favourite) bool {
+		return f.Season == 0 && slices.Contains(drop, f.ID)
+	})
+	changed := n - len(fl.Items)
+	day := time.Now().Format("2006-01-02")
+	for _, f := range add {
+		if !slices.ContainsFunc(fl.Items, func(x Favourite) bool { return x.ID == f.ID && x.Season == 0 }) {
+			f.Season, f.Added, f.Acc = 0, day, curOwner()
+			fl.Items = append(fl.Items, f)
+			changed++
+		}
+	}
+	if changed > 0 {
+		saveFavs(fl)
+	}
+	return changed
+}
+
+// renameFav moves a whole-title favourite from one id to another, unless
+// the other is a favourite already.
+func renameFav(from, to string) {
+	favMu.Lock()
+	defer favMu.Unlock()
+	fl := LoadFavs()
+	i := slices.IndexFunc(fl.Items, func(f Favourite) bool { return f.ID == from && f.Season == 0 })
+	if i < 0 {
+		return
+	}
+	if slices.ContainsFunc(fl.Items, func(f Favourite) bool { return f.ID == to && f.Season == 0 }) {
+		fl.Items = slices.Delete(fl.Items, i, i+1)
+	} else {
+		fl.Items[i].ID, fl.Items[i].Source = to, "anime"
+	}
 	saveFavs(fl)
 }
 

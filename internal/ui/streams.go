@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
@@ -470,7 +471,13 @@ func (s *streamScreen) toggleWatched() tea.Cmd {
 		e.Season, e.Episode, e.EpTitle = t.Queue.Season, v.Episode, v.Title
 	}
 
-	if store.ToggleWatchedByEpisode(e) {
+	on := store.ToggleWatchedByEpisode(e)
+	var ids []string
+	if t.Queue != nil {
+		ids = []string{t.VideoID}
+	}
+	account.Mark(account.TrackFor(t.Meta.ID, t.Meta.Name, t.MediaType, t.VideoID, t.Queue), ids, on)
+	if on {
 		return toast("marked " + t.Label + " watched")
 	}
 	return toast("marked " + t.Label + " unwatched")

@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -113,8 +116,14 @@ func (s *promptScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 func (s *promptScreen) View() string {
 	var b strings.Builder
 	b.WriteString("  " + s.ti.View() + "\n")
+	wrap := lipgloss.NewStyle()
+	if s.w > 0 {
+		wrap = wrap.Width(max(10, s.w-3)) // wrapped, not cut: it's the instructions
+	}
 	for _, h := range s.help {
-		b.WriteString("\n  " + stHint.Render(h))
+		for _, l := range strings.Split(wrap.Render(h), "\n") {
+			b.WriteString("\n  " + stHint.Render(strings.TrimRight(l, " ")))
+		}
 	}
 	return b.String()
 }
@@ -234,6 +243,93 @@ func (s *confirmScreen) View() string {
 
 // fit wraps text to the screen, indented two cells.
 func (s *confirmScreen) fit(text string) string {
+	if s.w > 12 {
+		text = lipgloss.NewStyle().Width(s.w - 2).Render(text)
+	}
+	return "  " + strings.ReplaceAll(text, "\n", "\n  ")
+}
+
+// ── Pick screen ───────────────────────────────────────────────────────────────
+
+// pickOption is one numbered answer. wait keeps it locked for a while, for
+// the answer that can't be taken back.
+type pickOption struct {
+	label string
+	wait  time.Duration
+	do    func() tea.Cmd
+}
+
+type pickTickMsg struct{ s *pickScreen }
+
+// pickScreen asks a question with numbered answers; esc cancels.
+type pickScreen struct {
+	baseScreen
+	title, message string
+	opts           []pickOption
+	opened         time.Time
+}
+
+func newPick(title, message string, opts ...pickOption) *pickScreen {
+	return &pickScreen{title: title, message: message, opts: opts, opened: time.Now()}
+}
+
+func (s *pickScreen) Title() string { return s.title }
+
+func (s *pickScreen) Footer() string {
+	return keyHint([2]string{"1-" + strconv.Itoa(len(s.opts)), "choose"}, [2]string{"esc", "cancel"})
+}
+
+func (s *pickScreen) left(o pickOption) time.Duration {
+	return o.wait - time.Since(s.opened)
+}
+
+func (s *pickScreen) tick() tea.Cmd {
+	for _, o := range s.opts {
+		if s.left(o) > 0 {
+			return tea.Tick(time.Second, func(time.Time) tea.Msg { return pickTickMsg{s} })
+		}
+	}
+	return nil
+}
+
+func (s *pickScreen) Init() tea.Cmd { return s.tick() }
+
+func (s *pickScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
+	switch m := msg.(type) {
+	case pickTickMsg:
+		if m.s == s {
+			return s, s.tick()
+		}
+	case tea.KeyMsg:
+		k := m.String()
+		if k == "esc" || k == "q" || k == "n" {
+			return s, pop()
+		}
+		if i, err := strconv.Atoi(k); err == nil && i >= 1 && i <= len(s.opts) {
+			o := s.opts[i-1]
+			if s.left(o) > 0 {
+				return s, nil
+			}
+			return s, tea.Sequence(pop(), o.do())
+		}
+	}
+	return s, nil
+}
+
+func (s *pickScreen) View() string {
+	var b strings.Builder
+	b.WriteString(s.fit(stTitle.Render(s.message)) + "\n\n")
+	for i, o := range s.opts {
+		line := stSub.Render(strconv.Itoa(i+1)) + "  " + o.label
+		if l := s.left(o); l > 0 {
+			line = grey(fmt.Sprintf("%d  %s · in %ds", i+1, o.label, int(l.Seconds()+0.999)))
+		}
+		b.WriteString("  " + line + "\n")
+	}
+	return b.String()
+}
+
+func (s *pickScreen) fit(text string) string {
 	if s.w > 12 {
 		text = lipgloss.NewStyle().Width(s.w - 2).Render(text)
 	}

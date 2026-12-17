@@ -1,0 +1,110 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"stremio-cliuwu/internal/account"
+	"stremio-cliuwu/internal/store"
+)
+
+func key(k string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)} }
+
+// The account choice can't be taken until its wait is over.
+func TestPickWaits(t *testing.T) {
+	var got []int
+	p := newPick("t", "q",
+		pickOption{label: "a", do: func() tea.Cmd { got = append(got, 1); return nil }},
+		pickOption{label: "b", wait: 5 * time.Second, do: func() tea.Cmd { got = append(got, 2); return nil }})
+	if p.Init() == nil {
+		t.Error("no tick to count down")
+	}
+	if _, cmd := p.Update(key("2")); cmd != nil {
+		t.Fatal("took the locked choice at once")
+	}
+	p.opened = p.opened.Add(-5 * time.Second)
+	if _, cmd := p.Update(key("2")); cmd == nil {
+		t.Fatal("still locked after the wait")
+	}
+	if p.Init() != nil {
+		t.Error("still ticking with nothing locked")
+	}
+	if len(got) != 1 || got[0] != 2 {
+		t.Errorf("ran %v", got)
+	}
+}
+
+func TestHistoryDeleteFollowsSetting(t *testing.T) {
+	cfg := store.Config{}
+	ctx = &appCtx{cfg: &cfg}
+	s := &historyScreen{}
+	var local, remote int
+	l := func() tea.Cmd { local++; return nil }
+	r := func() { remote++ }
+
+	s.remove("t", "q", false, l, r) // signed out: local only, no question
+	if local != 1 || remote != 0 {
+		t.Fatalf("signed out: local %d remote %d", local, remote)
+	}
+
+	if err := account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { account.SignOut() })
+
+	cfg.AccountDeletes = "always"
+	s.remove("t", "q", false, l, r)
+	if local != 2 || remote != 1 {
+		t.Fatalf("always: local %d remote %d", local, remote)
+	}
+	cfg.AccountDeletes = "never"
+	s.remove("t", "q", false, l, r)
+	if local != 3 || remote != 1 {
+		t.Fatalf("never: local %d remote %d", local, remote)
+	}
+	cfg.AccountDeletes = ""
+	msg := s.remove("t", "q", false, l, r)()
+	pm, ok := msg.(pushMsg)
+	if !ok {
+		t.Fatalf("ask didn't ask: %T", msg)
+	}
+	p := pm.s.(*pickScreen)
+	if _, cmd := p.Update(key("2")); cmd != nil || p.opts[1].wait != accountWait || p.opts[0].wait != 0 {
+		t.Fatal("deleting on the account didn't wait")
+	}
+	p.opts[1].do()
+	if local != 4 || remote != 2 {
+		t.Fatalf("ask, both: local %d remote %d", local, remote)
+	}
+}
+
+func TestUploadOffer(t *testing.T) {
+	msg := askUpload(make([]store.Local, 2))()
+	c, ok := msg.(pushMsg).s.(*confirmScreen)
+	if !ok || c.yesLabel != "upload" || c.onNo != nil || !strings.Contains(c.message, "(2 titles)") {
+		t.Fatalf("offer = %+v", msg)
+	}
+}
+
+// Titles the Stremio apps can't look up aren't offered for upload.
+func TestFirstSyncCountsSyncable(t *testing.T) {
+	store.ClearAllHistory()
+	store.AddHistory(store.HistoryEntry{ID: "tt7001", Type: "movie", Name: "A", VideoID: "tt7001"}, 100)
+	store.AddHistory(store.HistoryEntry{ID: "myaddon:9", Type: "movie", Name: "B", VideoID: "myaddon:9"}, 100)
+	m, ok := firstSync()().(uploadAskMsg)
+	if !ok || len(m.titles) != 1 || m.titles[0].ID != "tt7001" {
+		t.Fatalf("offered %+v", m.titles)
+	}
+}
+
+func TestEntryLabel(t *testing.T) {
+	if l := entryLabel(store.HistoryEntry{Name: "Film", VideoID: "tt0032599"}); l != "Film" {
+		t.Errorf("film = %q", l)
+	}
+	if l := entryLabel(store.HistoryEntry{Name: "Show", Season: 1, Episode: 2, VideoID: "tt1:1:2"}); l != "Show S01E02" {
+		t.Errorf("episode = %q", l)
+	}
+}

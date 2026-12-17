@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
@@ -69,6 +71,7 @@ func (s *seasonScreen) Init() tea.Cmd {
 		s.busy.start("fetching episode list…"),
 		func() tea.Msg {
 			sm := stremio.GetSeriesMeta(addons, m)
+			account.ApplyBits(cmp.Or(m.ID, sm.ID), sm.Videos) // history keeps the id it was opened by
 
 			// Season 0 is a real season — it's where specials, OVAs and
 			// recaps live. On a kitsu-backed series it opens a list of those
@@ -258,7 +261,7 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			// Favourite what the screen is showing, not what the cursor
 			// happens to be sitting on. Press f inside a season to pin that
 			// season instead.
-			if store.ToggleFav(store.Favourite{
+			if toggleFav(store.Favourite{
 				Name: s.show.Name, ID: s.show.ID, Type: s.show.Type,
 				Source: s.show.Source, Year: s.show.Year, Base: s.show.Base,
 			}) {
@@ -282,7 +285,7 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 						break
 					}
 				}
-				store.SetSeasonWatched(s.show, season, eps, !all)
+				markSeason(s.show, s.sm, season, eps, !all)
 				s.rebuild()
 				s.list.Focus(i)
 				if all {
@@ -509,7 +512,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			pos, _, _ := store.GetPositionByEpisode(s.show.ID, s.season, s.eps[i].Episode)
 			return s, push(s.streamFor(i, pos))
 		case "f":
-			if store.ToggleFav(store.Favourite{
+			if toggleFav(store.Favourite{
 				Name: s.show.Name, ID: s.show.ID, Type: s.show.Type,
 				Source: s.show.Source, Year: s.show.Year, Season: s.season, Base: s.show.Base,
 			}) {
@@ -541,6 +544,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				}
 
 				now := store.ToggleWatchedByEpisode(e)
+				account.Mark(account.TrackFor(s.show.ID, s.show.Name, "series", v.ID, &q), []string{v.ID}, now)
 				s.rebuild()
 				s.list.Focus(i)
 				if now {
@@ -558,7 +562,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					break
 				}
 			}
-			store.SetSeasonWatched(s.show, s.season, s.eps, !allWatched)
+			markSeason(s.show, s.sm, s.season, s.eps, !allWatched)
 			cur := s.list.Selected()
 			s.rebuild()
 			if cur >= 0 {
@@ -607,3 +611,19 @@ func (s *episodeScreen) View() string {
 	}
 	return joinPane(s.list.View(), paneLayout(s.w, &s.info), &s.info)
 }
+
+// markSeason sets a season watched or not, here and on the account.
+func markSeason(show stremio.Meta, sm stremio.SeriesMeta, season int, eps []stremio.Video, on bool) {
+	store.SetSeasonWatched(show, season, eps, on)
+	if len(eps) == 0 {
+		return
+	}
+	ids := make([]string, len(eps))
+	for i, v := range eps {
+		ids[i] = v.ID
+	}
+	q := stremio.EpQueue{Show: show, Season: season, Episodes: eps, Index: len(eps) - 1, All: sm.Videos}
+	accountMark(account.TrackFor(show.ID, show.Name, "series", ids[len(ids)-1], &q), ids, on)
+}
+
+var accountMark = account.Mark // tests swap it

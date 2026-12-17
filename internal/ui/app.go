@@ -287,13 +287,26 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.stack = a.stack[:len(a.stack)-1]
 		}
 		a.resize()
-		return a, a.refreshTop()
+		return a, tea.Batch(a.refreshTop(), pullCmd())
 
 	case popRootMsg:
 		clear(a.stack[1:])
 		a.stack = a.stack[:1]
 		a.resize()
+		return a, tea.Batch(a.refreshTop(), pullCmd())
+
+	case pulledMsg:
 		return a, a.refreshTop()
+
+	case syncedMsg:
+		syncing.Store(false)
+		if m.err != nil {
+			return a, tea.Batch(a.refreshTop(), toastErr("stremio: "+m.err.Error()))
+		}
+		return a, tea.Batch(a.refreshTop(), toast(fmt.Sprintf("synced · %d in, %d out", m.in, m.out)))
+
+	case uploadAskMsg:
+		return a, tea.Batch(a.refreshTop(), askUpload(m.titles))
 
 	case replaceMsg:
 		m.s.SetSize(a.w, a.bodyHeight())
@@ -342,6 +355,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		ctx.refs, ctx.addons = m.refs, m.addons
+		metaAddons.Store(&m.addons)
 		// An edited addon url or a newly enabled addon should be asked straight away.
 		stremio.ClearStreams()
 		stremio.CacheSubs.Clear()

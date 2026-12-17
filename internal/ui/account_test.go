@@ -1,0 +1,109 @@
+package ui
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+	"rsc.io/qr"
+
+	"stremio-cliuwu/internal/account"
+	"stremio-cliuwu/internal/store"
+)
+
+// The drawn code must hold the same modules as the encoder's, or phones
+// can't read it.
+func TestQRBlockMatchesCode(t *testing.T) {
+	const link = "https://link.stremio.com/AB12"
+	c, _ := qr.Encode(link, qr.L)
+	lines := strings.Split(ansi.Strip(qrBlock(link)), "\n")
+	n := c.Size + 4
+	if len(lines) != (n+1)/2 {
+		t.Fatalf("%d lines, want %d", len(lines), (n+1)/2)
+	}
+	for row, l := range lines {
+		cells := []rune(l)
+		if len(cells) != n {
+			t.Fatalf("line %d is %d wide, want %d", row, len(cells), n)
+		}
+		for x, r := range cells {
+			top := c.Black(x-2, 2*row-2)
+			bot := c.Black(x-2, 2*row-1)
+			want := map[[2]bool]rune{{true, true}: '█', {true, false}: '▀', {false, true}: '▄', {false, false}: ' '}[[2]bool{top, bot}]
+			if r != want {
+				t.Fatalf("module %d,%d = %q, want %q", x, row, r, want)
+			}
+		}
+	}
+}
+
+// An unattended screen makes one fresh code, then stops asking the server.
+func TestLinkStopsAfterRenewing(t *testing.T) {
+	s := newAccountScreen()
+	gone := time.Now().Add(-time.Second)
+	s.link = &account.Link{Code: "AB12", Expires: gone}
+	if _, cmd := s.Update(linkPollMsg{id: s.id}); cmd == nil || s.renewed != 1 {
+		t.Fatalf("first expiry: cmd=%v renewed=%d", cmd != nil, s.renewed)
+	}
+	s.link = &account.Link{Code: "CD34", Expires: gone}
+	if _, cmd := s.Update(linkPollMsg{id: s.id}); cmd != nil || s.link != nil || !s.stale {
+		t.Fatalf("second expiry kept going: cmd=%v link=%v", cmd != nil, s.link)
+	}
+}
+
+// Signed in, settings itself has sync now and sign out; signed out, sign in.
+func TestAccountRowsInSettings(t *testing.T) {
+	cfg := store.Config{}
+	cfg.SetDefaults()
+	useCtx(t, &appCtx{cfg: &cfg})
+	labels := func(s *settingsScreen) (out []string) {
+		for _, r := range s.rows {
+			out = append(out, r.label)
+		}
+		return out
+	}
+	row := func(s *settingsScreen, label string) settingRow {
+		for _, r := range s.rows {
+			if r.label == label {
+				return r
+			}
+		}
+		t.Fatalf("no %q row: %v", label, labels(s))
+		return settingRow{}
+	}
+
+	s := newSettingsScreen()
+	if l := labels(s); !slices.Contains(l, "sign in") || slices.Contains(l, "sync now") || slices.Contains(l, "sign out") {
+		t.Fatalf("signed out: %v", l)
+	}
+
+	account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true})
+	t.Cleanup(func() { account.SignOut(); syncing.Store(false) })
+	s = newSettingsScreen()
+	s.SetSize(120, 40)
+	if slices.Contains(labels(s), "sign in") {
+		t.Fatal("signed in, still offers sign in")
+	}
+	if row(s, "sign out").act() == nil {
+		t.Fatal("sign out did nothing")
+	}
+	if row(s, "sync now").act() == nil {
+		t.Fatal("sync now did nothing")
+	}
+	if !strings.Contains(ansi.Strip(s.View()), "syncing") {
+		t.Error("no sign it's syncing")
+	}
+	if row(s, "sync now").act() != nil {
+		t.Error("a second sync started while one runs")
+	}
+
+	// Signed out from further down: the cursor lands on sign in.
+	s.list.Focus(len(s.rows) - 1)
+	account.SignOut()
+	s.rebuild()
+	if i := s.list.Selected(); s.rows[i].label != "sign in" {
+		t.Errorf("cursor on %q after signing out", s.rows[i].label)
+	}
+}

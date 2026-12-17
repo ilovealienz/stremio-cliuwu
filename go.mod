@@ -11,6 +11,7 @@ require (
 	github.com/muesli/termenv v0.15.2
 	golang.org/x/image v0.18.0
 	golang.org/x/sys v0.27.0
+	rsc.io/qr v0.2.0
 )
 
 require (

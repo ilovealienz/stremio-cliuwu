@@ -68,6 +68,20 @@ type Config struct {
 	MpvCmdMovie string `json:"mpv_cmd_movie,omitempty"`
 	MpvCmdShow  string `json:"mpv_cmd_show,omitempty"`
 	MpvCmdAnime string `json:"mpv_cmd_anime,omitempty"`
+
+	// Whether history deletes also go to the Stremio account: "always",
+	// "never", or blank to ask each time.
+	AccountDeletes string `json:"account_deletes,omitempty"`
+
+	// Off: nothing goes to or comes from the account until "sync now".
+	AccountManual bool `json:"account_manual,omitempty"`
+
+	// An anime opened from the anime catalog and by its imdb id are two
+	// titles here, not one.
+	AnimeApart bool `json:"anime_apart,omitempty"`
+
+	// Anime goes to the account under kitsu ids, not imdb ones.
+	AccountKitsu bool `json:"account_kitsu,omitempty"`
 }
 
 // SetDefaults fills in anything missing. Returns true if it changed something,
@@ -210,6 +224,8 @@ type Favourite struct {
 	// by asking its addon for the file list, and nothing else records which
 	// addon that was.
 	Base string `json:"base,omitempty"`
+
+	Acc string `json:"acc,omitempty"` // as showState.Acc
 }
 
 type FavouriteList struct {
