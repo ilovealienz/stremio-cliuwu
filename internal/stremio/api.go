@@ -26,6 +26,7 @@ const (
 var HTTPClient = &http.Client{
 	Timeout: 15 * time.Second,
 	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment, // a Transport of our own drops this default
 		DialContext: (&net.Dialer{
 			Timeout:       10 * time.Second,
 			KeepAlive:     30 * time.Second,

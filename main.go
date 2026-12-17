@@ -17,6 +17,7 @@ var version = "dev"
 
 func main() {
 	update.Version = version
+	update.RemoveOld()
 	opts, run := parseArgs(os.Args[1:])
 	if !run {
 		return
@@ -35,6 +36,11 @@ func parseArgs(args []string) (ui.Options, bool) {
 		switch a {
 		case "--version", "-v":
 			fmt.Printf("%s %s\n", store.AppName, update.Version)
+			return o, false
+		case "--update", "-u":
+			if !selfUpdate() {
+				os.Exit(1)
+			}
 			return o, false
 		case "--config":
 			fmt.Println(store.ConfigDir())
@@ -68,6 +74,21 @@ func parseArgs(args []string) (ui.Options, bool) {
 	return o, true
 }
 
+func selfUpdate() bool {
+	fmt.Println("Checking for a newer release...")
+	tag, err := update.Install(func(s string) { fmt.Println(s) })
+	switch {
+	case update.IsUpToDate(err):
+		fmt.Printf("%s %s is the latest release.\n", store.AppName, update.Version)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return false
+	default:
+		fmt.Printf("Updated %s from %s to %s.\n", store.AppName, update.Version, strings.TrimPrefix(tag, "v"))
+	}
+	return true
+}
+
 func usage() {
 	fmt.Printf(`%s %s
 
@@ -82,6 +103,7 @@ func usage() {
     -m,  --movies          movies
     -t,  --shows           tv shows
     -a,  --anime           anime
+    -u,  --update          update to the latest release
     -v,  --version         print version
          --config          print the config directory
     -h,  --help            this

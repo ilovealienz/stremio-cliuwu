@@ -28,7 +28,7 @@ main() {
 	if [ "$os" = darwin ]; then
 		# A shell running under Rosetta reports x86_64 on Apple Silicon.
 		[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] && arch=arm64
-		[ "$arch" = arm64 ] || die "only Apple Silicon Macs have a build; Intel Macs can build from source"
+		[ "$arch" = arm64 ] || die "no build for Intel Macs"
 	fi
 
 	asset=$name-$os-$arch
@@ -117,14 +117,14 @@ is_sha256() {
 check_path() {
 	found=$(command -v "$name" 2>/dev/null || true)
 	if [ -n "$found" ] && [ "$found" != "$bin" ]; then
-		say "Note: $name currently runs another copy, $found. Remove it so $bin is used."
+		say "Note: running $name starts $found."
 	fi
 	case ":$PATH:" in *":$dir:"*) return ;; esac
 
 	say ""
-	say "$dir isn't in your PATH. To add it:"
+	say "$dir isn't in your PATH. Add it with:"
 	if [ -e /etc/NIXOS ] && [ "$dir" = "$HOME/.local/bin" ]; then
-		say "  set environment.localBinInPath = true; in your NixOS config"
+		say "  environment.localBinInPath = true;  (NixOS config)"
 	else
 		case "${SHELL:-}" in
 		*/fish) say "  fish_add_path $dir" ;;
@@ -137,7 +137,6 @@ check_path() {
 		*) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
 		esac
 	fi
-	say "then open a new terminal. Until then, run it as $bin"
 }
 
 check_mpv() {
@@ -146,11 +145,11 @@ check_mpv() {
 	[ -e /var/lib/flatpak/exports/bin/io.mpv.Mpv ] && return
 
 	say ""
-	say "$name plays everything through mpv, which wasn't found. To install it:"
+	say "mpv not found. Install it with:"
 	if [ "$os" = darwin ]; then
 		say "  brew install mpv"
 	elif [ -e /etc/NIXOS ]; then
-		say "  add mpv to environment.systemPackages (or home.packages)"
+		say "  environment.systemPackages = [ pkgs.mpv ];  (NixOS config)"
 	else
 		for pm in "apt-get install" "dnf install" "pacman -S" "zypper install" "apk add" "xbps-install"; do
 			if command -v "${pm%% *}" >/dev/null 2>&1; then
@@ -158,7 +157,7 @@ check_mpv() {
 				return
 			fi
 		done
-		say "  use your package manager, or see https://mpv.io/installation/"
+		say "  see https://mpv.io/installation/"
 	fi
 }
 

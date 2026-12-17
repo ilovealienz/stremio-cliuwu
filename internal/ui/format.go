@@ -500,7 +500,9 @@ func updateLine(u update.Info) string {
 	case update.Current:
 		return good("● up to date")
 	case update.Available:
-		return bad("● "+u.Latest+" available") + stHint.Render("  ·  u to open")
+		return bad("● "+u.Latest+" available") + stHint.Render("  ·  u to update")
+	case update.Installed:
+		return good("● "+u.Latest+" installed") + stHint.Render("  ·  restart to use it")
 	case update.Ahead:
 		return stWarn.Render("● unreleased build") + stHint.Render("  ·  latest is "+u.Latest)
 	}

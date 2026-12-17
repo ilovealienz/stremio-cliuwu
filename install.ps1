@@ -97,14 +97,24 @@ function Install-StremioCliuwu {
             [Environment]::SetEnvironmentVariable($dummy, '1', 'User')
             [Environment]::SetEnvironmentVariable($dummy, $null, 'User')
             $env:Path = "$($env:Path.TrimEnd(';'));$dir"
-            Write-Host "Added $dir to your PATH; new terminals will find $name."
+            Write-Host "Added $dir to PATH (new terminals only)."
         }
     }
     finally { $key.Dispose() }
 
+    # A console exe opened from the Start menu gets its own terminal window.
+    try {
+        $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"
+        $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+        $sc.TargetPath = $exe
+        $sc.WorkingDirectory = $env:USERPROFILE
+        $sc.Save()
+    }
+    catch { Write-Host "Couldn't add the Start menu shortcut: $($_.Exception.Message)" }
+
     $found = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found -and $found.Source -ne $exe) {
-        Write-Host "Note: $name currently runs another copy, $($found.Source). Remove it so $exe is used."
+        Write-Host "Note: running $name starts $($found.Source)."
     }
 
     function Find-Mpv {
@@ -120,9 +130,8 @@ function Install-StremioCliuwu {
 
     if (-not (Find-Mpv)) {
         Write-Host ''
-        Write-Host "$name plays everything through mpv, which wasn't found. To install it:"
+        Write-Host 'mpv not found. Install it with:'
         Write-Host '  winget install shinchiro.mpv'
-        Write-Host 'or get it from https://mpv.io/installation/ and set its path in settings.'
     }
 }
 

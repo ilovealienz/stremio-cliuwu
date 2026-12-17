@@ -16,26 +16,22 @@ CLICK SCREENSHOT FOR VIDEO DEMO
 
 ## Install
 
-On Linux or macOS:
+Linux and macOS:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/ilovealienz/stremio-cliuwu/main/install.sh | sh
 ```
 
-On Windows, in PowerShell:
+Windows (PowerShell):
 
 ```
 irm https://raw.githubusercontent.com/ilovealienz/stremio-cliuwu/main/install.ps1 | iex
 ```
 
-This puts the latest release in `~/.local/bin` (`%LOCALAPPDATA%\Programs\stremio-cliuwu`
-on Windows), checks it against the release's `checksums.txt`, and tells you if
-that folder isn't on your PATH or mpv is missing. Nothing needs sudo. Run it
-again to upgrade, and delete the binary to uninstall. Set
-`STREMIO_CLIUWU_INSTALL_DIR` to use another folder, or `STREMIO_CLIUWU_VERSION`
-to a release tag to install that release instead of the latest.
+To update, run `stremio-cliuwu -u` (or press `u` in settings), or run the
+script again.
 
-You can also grab a binary from [releases](https://github.com/ilovealienz/stremio-cliuwu/releases),
+Or grab a binary from [releases](https://github.com/ilovealienz/stremio-cliuwu/releases),
 or build it yourself:
 
 ```
@@ -44,9 +40,7 @@ cd stremio-cliuwu
 go build -o stremio-cliuwu .
 ```
 
-Each release has a `checksums.txt`. To check a download, run
-`sha256sum -c --ignore-missing checksums.txt` in the folder you saved both to
-(`shasum -a 256 -c --ignore-missing` on macOS).
+To check a download: `sha256sum -c --ignore-missing checksums.txt` (or `shasum -a 256 -c ...`).
 
 You'll need [mpv](https://mpv.io) installed. That's the only requirement.
 

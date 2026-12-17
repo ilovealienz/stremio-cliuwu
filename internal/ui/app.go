@@ -194,6 +194,11 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case player.NoticeMsg:
 		return a, toast(m.Text)
 
+	case installedMsg:
+		next, cmd := a.top().Update(msg)
+		a.stack[len(a.stack)-1] = next
+		return a, tea.Batch(cmd, installedToast(m))
+
 	case download.TickMsg:
 		next, cmd := a.top().Update(msg)
 		a.stack[len(a.stack)-1] = next

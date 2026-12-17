@@ -24,7 +24,8 @@ const (
 	Unknown State = iota
 	Current
 	Available
-	Ahead // running a build newer than the last release
+	Ahead     // running a build newer than the last release
+	Installed // the latest release replaced this binary; used from the next start
 )
 
 type Info struct {
