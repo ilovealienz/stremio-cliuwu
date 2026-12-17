@@ -158,10 +158,10 @@ func catalogURL(ref CatalogRef, skip int, genre string) string {
 		extras = append(extras, fmt.Sprintf("skip=%d", skip))
 	}
 	if len(extras) == 0 {
-		return fmt.Sprintf("%s/catalog/%s/%s.json", ref.Base, ref.Type, url.PathEscape(ref.ID))
+		return Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s.json", ref.Type, url.PathEscape(ref.ID)))
 	}
-	return fmt.Sprintf("%s/catalog/%s/%s/%s.json",
-		ref.Base, ref.Type, url.PathEscape(ref.ID), strings.Join(extras, "&"))
+	return Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s/%s.json",
+		ref.Type, url.PathEscape(ref.ID), strings.Join(extras, "&")))
 }
 
 // FetchCatalog pulls one page. skip is ignored by catalogs that don't declare
@@ -258,8 +258,8 @@ func Search(addons []Addon, query string) ([]Meta, error) {
 		wg.Add(1)
 		go func(i int, ref CatalogRef) {
 			defer wg.Done()
-			u := fmt.Sprintf("%s/catalog/%s/%s/search=%s.json",
-				ref.Base, ref.Type, url.PathEscape(ref.ID), url.QueryEscape(q))
+			u := Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s/search=%s.json",
+				ref.Type, url.PathEscape(ref.ID), url.QueryEscape(q)))
 
 			var resp catalogResponse
 			if errs[i] = GetJSON(u, &resp); errs[i] != nil {
@@ -425,7 +425,7 @@ func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (
 			var resp struct {
 				Meta MetaDetail `json:"meta"`
 			}
-			u := fmt.Sprintf("%s/meta/%s/%s.json", base, mediaType, url.PathEscape(id))
+			u := Resource(base, fmt.Sprintf("/meta/%s/%s.json", mediaType, url.PathEscape(id)))
 			if GetJSON(u, &resp) != nil || resp.Meta.Name == "" {
 				continue
 			}
@@ -470,7 +470,7 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 		var resp struct {
 			Meta SeriesMeta `json:"meta"`
 		}
-		u := fmt.Sprintf("%s/meta/series/%s.json", base, url.PathEscape(m.ID))
+		u := Resource(base, fmt.Sprintf("/meta/series/%s.json", url.PathEscape(m.ID)))
 		if GetJSON(u, &resp) != nil || len(resp.Meta.Videos) == 0 {
 			continue
 		}
@@ -487,7 +487,7 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 			var full struct {
 				Meta SeriesMeta `json:"meta"`
 			}
-			fu := fmt.Sprintf("%s/meta/series/%s.json", base, url.PathEscape(id))
+			fu := Resource(base, fmt.Sprintf("/meta/series/%s.json", url.PathEscape(id)))
 			if GetJSON(fu, &full) == nil && len(full.Meta.Videos) > len(resp.Meta.Videos) {
 				for i, v := range full.Meta.Videos {
 					full.Meta.Videos[i] = v.fill()

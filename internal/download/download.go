@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -48,6 +49,11 @@ var downloadClient = &http.Client{
 // to its final name, which looked like a finished download and destroyed the
 // sidecar the resume depends on.
 var errStopped = errors.New("stopped")
+
+var errStalled = errors.New("the connection stalled — enter to resume")
+
+// stallTimeout fails a download that has sent nothing for this long.
+var stallTimeout = 60 * time.Second
 
 type State int
 
@@ -946,7 +952,17 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 	// counts this one even though fetch set it before starting this goroutine.
 	d.mu.Lock()
 	lastBytes := dl.Done
+	abort := d.abort[dl.ID]
 	d.mu.Unlock()
+
+	var stalled atomic.Bool
+	stall := time.AfterFunc(stallTimeout, func() {
+		stalled.Store(true)
+		if abort != nil {
+			abort()
+		}
+	})
+	defer stall.Stop()
 
 	for {
 		d.mu.Lock()
@@ -958,6 +974,7 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			stall.Reset(stallTimeout)
 			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -985,6 +1002,9 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 			d.mu.Lock()
 			stopped := d.cancel[dl.ID]
 			d.mu.Unlock()
+			if stalled.Load() && !stopped {
+				return errStalled
+			}
 			if stopped || errors.Is(rerr, context.Canceled) {
 				return errStopped
 			}

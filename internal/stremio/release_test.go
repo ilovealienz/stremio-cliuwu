@@ -221,3 +221,21 @@ func TestCommonReleaseNames(t *testing.T) {
 		t.Error("SDR and Dolby Vision treated as the same")
 	}
 }
+
+func TestNameEpisodeRanges(t *testing.T) {
+	for name, want := range map[string][3]int{
+		"Show.S01E05-E07.mkv":   {1, 5, 7},
+		"Show.S01E05-07.mkv":    {1, 5, 7},
+		"Show.S01E05E06E07.mkv": {1, 5, 7},
+		"Show.S01E05.E06.mkv":   {1, 5, 6},
+		"Show.S01E05-1080p.mkv": {1, 5, 5},
+		"Show.S01E05-x264.mkv":  {1, 5, 5},
+		"Show.S01E05E03.mkv":    {1, 5, 3},
+		"Show.1x05.mkv":         {1, 5, 5},
+	} {
+		s, first, last, ok := NameEpisode(name)
+		if got := [3]int{s, first, last}; !ok || got != want {
+			t.Errorf("%s: got %v %v, want %v", name, got, ok, want)
+		}
+	}
+}

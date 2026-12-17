@@ -96,9 +96,11 @@ func TestCleanErrSaysWhatHappened(t *testing.T) {
 	wrap := func(err error) error {
 		return CleanErr(&url.Error{Op: "Get", URL: "https://addon.test/manifest.json", Err: err})
 	}
+	dns := &net.DNSError{Err: "no such host", Name: "addon.test", IsNotFound: true}
+	refused := &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 	for err, want := range map[error]string{
-		&net.DNSError{Err: "no such host", Name: "addon.test", IsNotFound: true}: "can't find addon.test — offline, or the address is wrong",
-		&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}:                      "addon.test refused the connection",
+		dns:                      "can't find addon.test — offline, or the address is wrong",
+		refused:                  "addon.test refused the connection",
 		context.DeadlineExceeded: "addon.test didn't answer in time",
 	} {
 		got := wrap(err)

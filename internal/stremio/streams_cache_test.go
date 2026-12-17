@@ -213,9 +213,39 @@ func TestStreamBytes(t *testing.T) {
 		{Stream{Description: "💾 2.1 GiB"}, gib(2.1)},
 		{hinted, 1234},
 		{Stream{Title: "no size here 1080p"}, 0},
+		{Stream{Description: "📊 8.5 Mbps"}, 0},
+		{Stream{Description: "(12 Mbps) 💾 4.2 GB"}, gib(4.2)},
+		{Stream{Description: "📦 4.2 GB · 12 ᴹᵇᵖˢ"}, gib(4.2)},
 	} {
 		if got := StreamBytes(c.st); got != c.want {
 			t.Errorf("%q: got %d, want %d", c.st.Title+c.st.Description, got, c.want)
 		}
 	}
 }
+
+func TestAddonQueryKept(t *testing.T) {
+	var got []string
+	saved := HTTPClient.Transport
+	HTTPClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		got = append(got, r.URL.String())
+		rec := httptest.NewRecorder()
+		rec.WriteString(`{"streams":[]}`)
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() { HTTPClient.Transport = saved; ClearStreams() })
+	ClearStreams()
+
+	a := testAddon("query.test")
+	a.TransportURL = "http://query.test/abc%2F/manifest.json?key=1"
+	GetStreams([]Addon{a}, "movie", "tt1")
+	if want := "http://query.test/abc%2F/stream/movie/tt1.json?key=1"; len(got) != 1 || got[0] != want {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+	if r := Resource("http://x.test/a", "/meta/series/tt2.json"); r != "http://x.test/a/meta/series/tt2.json" {
+		t.Errorf("no query: %q", r)
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -54,7 +54,7 @@ func FetchFiles(m stremio.Meta) ([]FileVideo, error) {
 			Videos []FileVideo `json:"videos"`
 		} `json:"meta"`
 	}
-	u := fmt.Sprintf("%s/meta/%s/%s.json", base, mediaType, url.PathEscape(m.ID))
+	u := stremio.Resource(base, fmt.Sprintf("/meta/%s/%s.json", mediaType, url.PathEscape(m.ID)))
 	if err := stremio.GetJSON(u, &resp); err != nil {
 		return nil, err
 	}

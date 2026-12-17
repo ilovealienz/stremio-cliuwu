@@ -44,9 +44,17 @@ func NormalizeManifestURL(raw string) (string, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		u.Scheme = "https"
 	}
-	if !strings.HasSuffix(u.Path, "/manifest.json") {
-		u.Path = strings.TrimRight(u.Path, "/") + "/manifest.json"
+	// escaped, so %2F and %3D survive
+	p := strings.TrimRight(u.EscapedPath(), "/")
+	p = strings.TrimSuffix(p, "/configure")
+	if !strings.HasSuffix(p, "/manifest.json") {
+		p += "/manifest.json"
 	}
+	if u.Path, err = url.PathUnescape(p); err != nil {
+		return "", fmt.Errorf("not a url: %v", err)
+	}
+	u.RawPath = p
+	u.Fragment, u.RawFragment = "", ""
 	return u.String(), nil
 }
 
@@ -65,9 +73,23 @@ func addonLabel(a Addon) string {
 	return "addon"
 }
 
-// addonBase strips /manifest.json to get the resource root.
+// addonBase strips /manifest.json, keeping any query for Resource.
 func addonBase(a Addon) string {
-	return strings.TrimSuffix(strings.TrimRight(a.TransportURL, "/"), "/manifest.json")
+	u, q, _ := strings.Cut(a.TransportURL, "?")
+	u = strings.TrimSuffix(strings.TrimRight(u, "/"), "/manifest.json")
+	if q != "" {
+		return u + "?" + q
+	}
+	return u
+}
+
+// Resource joins base and path, with base's query after the path, as Stremio does.
+func Resource(base, path string) string {
+	u, q, ok := strings.Cut(base, "?")
+	if !ok {
+		return base + path
+	}
+	return u + path + "?" + q
 }
 
 // RedactURL hides credentials embedded in an addon path so the TUI and any

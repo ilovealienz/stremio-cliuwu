@@ -280,6 +280,16 @@ func smokeApp(t *testing.T, w, h int) *run {
 		addons: []stremio.Addon{addon},
 	})
 	r := &run{t: t, a: newApp(newMenuScreen()), w: w, h: h}
+	// before the transport is put back, so no fetch races it
+	t.Cleanup(func() {
+		for _, ch := range r.pending {
+			select {
+			case <-ch:
+			case <-time.After(10 * time.Second):
+				t.Error("a command never finished")
+			}
+		}
+	})
 	r.do(r.a.Init(), 0)
 	r.send(tea.WindowSizeMsg{Width: w, Height: h})
 	return r

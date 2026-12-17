@@ -216,6 +216,10 @@ func TestManifestURLs(t *testing.T) {
 		"stremio://addon.example/torbox=abcdefghijk/manifest.json",
 		"[Torrentio](https://torrentio.strem.fun/realdebrid=XYZ123456/)",
 		"ftp://weird.example/path", "http://127.0.0.1:11470/", "https:///nohost",
+		"https://aio.example/stremio/abc%2Bdef%2Fgh%3D/eyJ%2F",
+		"https://torrentio.strem.fun/providers=yts|realdebrid=KEY/configure",
+		"https://x.example/abc/manifest.json?key=1", "https://x.example/abc/?key=1",
+		"https://x.example/abc/manifest.json#frag",
 	} {
 		u, err := NormalizeManifestURL(s)
 		out = append(out, fmt.Sprintf("norm(%q)=%q err=%v", s, u, err))

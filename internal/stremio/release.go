@@ -64,7 +64,7 @@ var rx struct {
 
 	resolution, source, service, codec, audio, hdr, flags, edition, lang []tag
 
-	animeGroup, sceneGroup, parenGroup, byGroup, tagWord, siteSuffix, junkSuffix, notGroup, trailing, ext, releaseLike, multiSubs, subsMarker, audioNote, episodeMark, hashOrNum, seasonEp, airDate, extra *regexp.Regexp
+	animeGroup, sceneGroup, parenGroup, byGroup, tagWord, siteSuffix, junkSuffix, notGroup, trailing, ext, releaseLike, multiSubs, subsMarker, audioNote, episodeMark, hashOrNum, seasonEp, digits, airDate, extra *regexp.Regexp
 }
 
 func loadRx() {
@@ -172,8 +172,9 @@ func loadRx() {
 		// Episode numbers in their usual forms: S01E02, S01 E02, 1x02, E02,
 		// Cap.102, "- 02".
 		rx.episodeMark = regexp.MustCompile(`(?i)\bs\d{1,2}[ ._]?e\d{1,4}(?:v\d)?\b|\b\d{1,2}x\d{1,4}\b|\be(?:p|pisode)?[ ._]?\d{1,4}(?:v\d)?\b|\bcap\.?\d{2,4}\b|\s-\s\d{1,4}(?:v\d)?\b|_-_\d{1,4}|\b(?:19|20)\d{2}[ ._-]\d{2}[ ._-]\d{2}\b`)
-		rx.seasonEp = regexp.MustCompile(`(?i)\bs(\d{1,2})[ ._]?e(\d{1,4})(?:[ ._-]?e(\d{1,4}))?|\b(\d{1,2})x(\d{1,4})\b`)
+		rx.seasonEp = regexp.MustCompile(`(?i)\bs(\d{1,2})[ ._]?e(\d{1,4})((?:[ ._-]?e\d{1,4}|-\d{1,4}\b)*)|\b(\d{1,2})x(\d{1,4})\b`)
 		rx.extra = regexp.MustCompile(`(?i)\b(?:specials?|sp\d*|ova|oad|ona|extras?|nc(?:op|ed)|pv|preview|recap|lite)\b|\b\d{1,3}[ ._-]?(?:to|~)[ ._-]?\d{1,3}\b`)
+		rx.digits = regexp.MustCompile(`\d+`)
 		rx.airDate = regexp.MustCompile(`\b((?:19|20)\d{2})[ ._-](\d{2})[ ._-](\d{2})\b`)
 		// Bare numbers and CRC hashes say nothing about a release's shape.
 		rx.hashOrNum = regexp.MustCompile(`^(?:\d+|[0-9a-f]{8})$`)
@@ -504,7 +505,7 @@ func Extra(name string) bool {
 }
 
 // NameEpisode reads the season and episodes a release name gives, as S01E02,
-// S01E01E02 or 1x02.
+// S01E01E02, S01E01-E03, S01E01-03 or 1x02.
 func NameEpisode(name string) (season, first, last int, ok bool) {
 	loadRx()
 	m := rx.seasonEp.FindStringSubmatch(name)
@@ -515,7 +516,8 @@ func NameEpisode(name string) (season, first, last int, ok bool) {
 	if m[1] != "" {
 		season, first, last = n(m[1]), n(m[2]), n(m[2])
 		if m[3] != "" {
-			last = n(m[3]) // backwards, it matches no episode: a bad name is skipped
+			nums := rx.digits.FindAllString(m[3], -1)
+			last = n(nums[len(nums)-1]) // backwards, it matches no episode: a bad name is skipped
 		}
 	} else {
 		season, first, last = n(m[4]), n(m[5]), n(m[5])

@@ -13,7 +13,7 @@ var (
 	invisRe  = regexp.MustCompile(`[\x{200b}-\x{200f}\x{2060}-\x{206f}\x{fe0f}\x{00ad}\x{feff}\x{200d}\x{200c}\x{180e}\x{00a0}\x{202a}-\x{202e}\x{2028}\x{2029}]+`)
 	ResRe    = regexp.MustCompile(`(?i)\b(4K|2K|2160[Pp]|1440[Pp]|1080[Pp]|720[Pp]|480[Pp]|360[Pp])\b`)
 	SourceRe = regexp.MustCompile(`[〈<]([^〉>]+)[〉>]`)
-	SizeRe   = regexp.MustCompile(`(?i)(\d+\.?\d*)\s*(GB|MB|GiB|MiB)`)
+	SizeRe   = regexp.MustCompile(`(?i)(\d+\.?\d*)\s*(GB|MB|GiB|MiB)\b`) // \b: not the Mb of a bitrate
 	StarRe   = regexp.MustCompile(`[★☆✦✧⭐]+`)
 )
 

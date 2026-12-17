@@ -275,10 +275,11 @@ func sizeStep(n, want int64) int {
 
 // otherEpisode reports whether a release name says it's a different episode
 // from v: another number in the same season, one from the season just
-// finished up to was, or a date days off its airing.
+// finished up to was, or a date days off its airing. A multi-episode file
+// counts only for its first.
 func otherEpisode(name string, v, was stremio.Video, aired time.Time) bool {
 	if s, first, last, ok := stremio.NameEpisode(name); ok {
-		if s == v.Season && (v.Episode < first || v.Episode > last) {
+		if s == v.Season && (v.Episode != first || last < first) {
 			return true
 		}
 		if s != v.Season && s == was.Season && first <= was.Episode {

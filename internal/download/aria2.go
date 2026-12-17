@@ -147,14 +147,20 @@ func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
 		b := make([]byte, 16)
 		rand.Read(b)
 		p := &aria2Proc{port: port, secret: hex.EncodeToString(b), exited: make(chan struct{})}
+		// not on argv, which other users can read
+		conf, err := secretConf(p.secret)
+		if err != nil {
+			return nil, err
+		}
 		p.cmd = exec.Command(bin,
-			"--no-conf", "--enable-rpc", "--rpc-listen-port="+strconv.Itoa(port), "--rpc-secret="+p.secret,
+			"--conf-path="+conf, "--enable-rpc", "--rpc-listen-port="+strconv.Itoa(port),
 			"--stop-with-process="+strconv.Itoa(os.Getpid()), "--quiet=true",
 			"--file-allocation=none", "--continue=true", "--auto-file-renaming=false", "--allow-overwrite=false",
 			"--max-connection-per-server="+strconv.Itoa(aria2Conns), "--split="+strconv.Itoa(aria2Conns), "--min-split-size=8M",
 			"--max-tries=5", "--retry-wait=2", "--connect-timeout=15", "--timeout=60", "--auto-save-interval=10",
 			"--user-agent="+downloadUA)
 		if err := p.cmd.Start(); err != nil {
+			os.Remove(conf)
 			return nil, fmt.Errorf("couldn't start aria2c: %w", err)
 		}
 		go func() { p.cmd.Wait(); close(p.exited) }()
@@ -162,6 +168,7 @@ func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
 		// Up once the RPC answers; gone at once if the port was taken.
 		for i := 0; i < 50; i++ {
 			if _, err := p.call("aria2.getVersion"); err == nil {
+				os.Remove(conf)
 				raw, err := p.call("aria2.addUri", []string{link}, map[string]string{"dir": dir, "out": out})
 				if err != nil || json.Unmarshal(raw, &p.gid) != nil {
 					p.kill()
@@ -176,9 +183,28 @@ func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
 			}
 		}
 		p.kill()
+		os.Remove(conf)
 		lastErr = errors.New("aria2c didn't start")
 	}
 	return nil, lastErr
+}
+
+// secretConf writes the RPC secret to a private file. As --conf-path it also
+// keeps aria2c off the user's own config.
+func secretConf(secret string) (string, error) {
+	f, err := os.CreateTemp("", "stremio-cliuwu-aria2-*.conf")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString("rpc-secret=" + secret + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func (p *aria2Proc) call(method string, params ...any) (json.RawMessage, error) {

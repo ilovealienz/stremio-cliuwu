@@ -334,3 +334,41 @@ func TestAria2PathTooLong(t *testing.T) {
 	waitFor(t, "done", func() bool { return only(d).State == Done || only(d).State == Failed })
 	sameBytes(t, path, fs.files["ep.mkv"])
 }
+
+func TestAria2SecretKeptPrivate(t *testing.T) {
+	if !Aria2Found() {
+		t.Skip("aria2c not installed")
+	}
+	bin, err := aria2Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp) // Windows
+	t.Setenv("TEMP", tmp)
+	fs := newFileServer(t)
+	fs.expired.Store(true) // so it doesn't finish first
+	p, err := startAria2(bin, t.TempDir(), "ep.mkv", fs.URL+"/files/ep.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.kill()
+
+	for _, a := range p.cmd.Args {
+		if strings.Contains(a, p.secret) {
+			t.Errorf("secret on the command line: %q", a)
+		}
+	}
+	if left, _ := os.ReadDir(tmp); len(left) > 0 {
+		t.Errorf("config file left behind: %s", left[0].Name())
+	}
+	wrong := *p
+	wrong.secret = "wrong"
+	if _, err := wrong.call("aria2.getVersion"); err == nil {
+		t.Error("RPC answered a wrong secret")
+	}
+	if _, err := p.call("aria2.getVersion"); err != nil {
+		t.Errorf("RPC refused the right secret: %v", err)
+	}
+}

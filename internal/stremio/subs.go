@@ -149,7 +149,7 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 				var resp struct {
 					Subtitles []Subtitle `json:"subtitles"`
 				}
-				if GetJSON(base+p, &resp) != nil {
+				if GetJSON(Resource(base, p), &resp) != nil {
 					continue
 				}
 				found = append(found, resp.Subtitles...)

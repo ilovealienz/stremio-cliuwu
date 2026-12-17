@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -61,6 +62,12 @@ func returnMemoryWhenIdle() {
 
 // Run starts the UI and blocks until it exits.
 func Run(opts Options) {
+	// other errors don't stop it starting
+	if err := store.LockInstance(); errors.Is(err, store.ErrRunning) {
+		fmt.Fprintln(os.Stderr, store.AppName+" is already running in another terminal")
+		os.Exit(1)
+	}
+
 	// Collect sooner than the default; the heap is small. GOGC still wins if set.
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)

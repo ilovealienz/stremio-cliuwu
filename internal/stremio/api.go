@@ -274,7 +274,7 @@ func GetStreams(addons []Addon, mediaType, videoID string) ([]Stream, int) {
 		wg.Add(1)
 		go func(i int, a Addon) {
 			defer wg.Done()
-			u := fmt.Sprintf("%s/stream/%s/%s.json", addonBase(a), mediaType, url.PathEscape(videoID))
+			u := Resource(addonBase(a), fmt.Sprintf("/stream/%s/%s.json", mediaType, url.PathEscape(videoID)))
 			streams, ok := fetchStreams(key, addonBase(a), u)
 			results[i], failed[i] = streams, !ok
 		}(i, a)

@@ -564,11 +564,27 @@ func TestBackwardsRangeIsSkipped(t *testing.T) {
 	v, was := stremio.Video{Season: 1, Episode: 5}, stremio.Video{Season: 1, Episode: 4}
 	for name, other := range map[string]bool{
 		"Show.S01E05E03.1080p.mkv": true,
+		"Show.S01E05-03.1080p.mkv": true,
 		"Show.S01E05E06.1080p.mkv": false,
 		"Show.S01E05.1080p.mkv":    false,
 	} {
 		if got := otherEpisode(name, v, was, time.Time{}); got != other {
 			t.Errorf("%s: other episode %v, want %v", name, got, other)
+		}
+	}
+}
+
+func TestMultiEpisodeOnlyForFirst(t *testing.T) {
+	was := stremio.Video{Season: 1, Episode: 5}
+	for _, name := range []string{
+		"Show.S01E05-E07.1080p.mkv", "Show.S01E05-07.1080p.mkv",
+		"Show.S01E05E06E07.1080p.mkv", "Show.S01E05.E06.1080p.mkv",
+	} {
+		for ep, other := range map[int]bool{5: false, 6: true, 7: true} {
+			v := stremio.Video{Season: 1, Episode: ep}
+			if got := otherEpisode(name, v, was, time.Time{}); got != other {
+				t.Errorf("%s for E%02d: other episode %v, want %v", name, ep, got, other)
+			}
 		}
 	}
 }
