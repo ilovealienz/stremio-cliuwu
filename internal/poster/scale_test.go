@@ -153,3 +153,19 @@ func TestToSRGBEdges(t *testing.T) {
 		}
 	}
 }
+
+// An image narrower or shorter than the space for it is stretched, not a crash.
+func TestBoxScaleUp(t *testing.T) {
+	for _, d := range [][2]int{{1, 1}, {2, 3}, {10, 200}, {39, 5}, {41, 61}} {
+		src := image.NewRGBA(image.Rect(0, 0, d[0], d[1]))
+		for i := range src.Pix {
+			src.Pix[i] = 200
+		}
+		out := boxScale(src, 40, 60)
+		for x := range 40 {
+			if c := out.RGBAAt(x, 30); c.R != 200 {
+				t.Fatalf("%v: column %d is %v", d, x, c)
+			}
+		}
+	}
+}

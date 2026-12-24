@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -66,6 +67,9 @@ func (s *seasonScreen) layout() {
 func (s *seasonScreen) syncInfo() tea.Cmd { return s.info.Show(s.show) }
 
 func (s *seasonScreen) Init() tea.Cmd {
+	if ctx.loading && s.show.Base == "" {
+		return s.busy.start("loading addons…") // resume asks them
+	}
 	id, m, addons := s.id, s.show, ctx.addons
 	return tea.Batch(
 		s.busy.start("fetching episode list…"),
@@ -90,6 +94,14 @@ func (s *seasonScreen) Init() tea.Cmd {
 			return seriesMetaMsg{id: id, sm: sm, seasons: seasons}
 		},
 	)
+}
+
+// resume asks again for an episode list that was still loading.
+func (s *seasonScreen) resume() tea.Cmd {
+	if s.loaded {
+		return nil
+	}
+	return s.Init()
 }
 
 func (s *seasonScreen) Title() string { return s.show.Name }
@@ -168,7 +180,7 @@ func (s *seasonScreen) rebuild() {
 func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case seriesMetaMsg:
-		if m.id != s.id {
+		if m.id != s.id || s.loaded {
 			return s, nil
 		}
 		s.busy.stop()
@@ -227,7 +239,10 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, nil
 
 	case tea.WindowSizeMsg:
-		return s, s.syncInfo()
+		return s, tea.Batch(s.syncInfo(), s.info.Update(msg))
+
+	case addonsReadyMsg:
+		return s, s.resume()
 
 	case tea.KeyMsg:
 		if !s.list.Typing() {
@@ -277,21 +292,10 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 						eps = append(eps, v)
 					}
 				}
-				states := store.EpisodeStates(s.show.ID)
-				all := len(eps) > 0
-				for _, v := range eps {
-					if !states[[2]int{season, v.Episode}].Watched {
-						all = false
-						break
-					}
-				}
-				markSeason(s.show, s.sm, season, eps, !all)
+				cmd := toggleSeason(s.show, s.sm, season, eps)
 				s.rebuild()
 				s.list.Focus(i)
-				if all {
-					return s, toast(seasonLabel(season) + " marked unwatched")
-				}
-				return s, toast(seasonLabel(season) + " marked watched")
+				return s, cmd
 			}
 		case "esc", "backspace":
 			return s, pop()
@@ -372,6 +376,14 @@ func (s *episodeScreen) Init() tea.Cmd {
 	)
 }
 
+// resume asks again for episodes that were still loading.
+func (s *episodeScreen) resume() tea.Cmd {
+	if s.loaded {
+		return nil
+	}
+	return s.Init()
+}
+
 func (s *episodeScreen) Title() string {
 	if s.title != "" {
 		return s.title
@@ -398,7 +410,6 @@ func (s *episodeScreen) Footer() string {
 		[2]string{"w", "mark watched"},
 		[2]string{"W", "mark whole season"},
 		[2]string{"/", "filter"},
-		[2]string{"p", "open full poster"},
 		[2]string{"I", "imdb"},
 		[2]string{"b/esc", "back"},
 	)
@@ -451,7 +462,7 @@ func (s *episodeScreen) firstUnwatched() int {
 func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case episodesMsg:
-		if m.id != s.id {
+		if m.id != s.id || s.loaded {
 			return s, nil
 		}
 		s.busy.stop()
@@ -487,7 +498,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, nil
 
 	case tea.WindowSizeMsg:
-		return s, s.syncInfo()
+		return s, tea.Batch(s.syncInfo(), s.info.Update(msg))
 
 	case tea.KeyMsg:
 		if !s.list.Typing() {
@@ -554,24 +565,16 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 		case "W":
 			// Whole season, in one write rather than one per episode.
-			allWatched := true
-			states := store.EpisodeStates(s.show.ID)
-			for _, v := range s.eps {
-				if !states[[2]int{s.season, v.Episode}].Watched {
-					allWatched = false
-					break
-				}
+			if len(s.eps) == 0 {
+				return s, nil // still loading
 			}
-			markSeason(s.show, s.sm, s.season, s.eps, !allWatched)
+			cmd := toggleSeason(s.show, s.sm, s.season, s.eps)
 			cur := s.list.Selected()
 			s.rebuild()
 			if cur >= 0 {
 				s.list.Focus(cur)
 			}
-			if allWatched {
-				return s, toast(seasonLabel(s.season) + " marked unwatched")
-			}
-			return s, toast(seasonLabel(s.season) + " marked watched")
+			return s, cmd
 		case "s":
 			if i := s.list.Selected(); s.byName && i >= 0 && i < len(s.eps) && s.eps[i].Title != "" {
 				return s, push(newSearchScreenWith(s.eps[i].Title, "", false)) // all tabs: a live-action film is only on cinemeta
@@ -612,9 +615,29 @@ func (s *episodeScreen) View() string {
 	return joinPane(s.list.View(), paneLayout(s.w, &s.info), &s.info)
 }
 
+// toggleSeason marks a season's aired episodes watched, or the season
+// unwatched when they all are.
+func toggleSeason(show stremio.Meta, sm stremio.SeriesMeta, season int, eps []stremio.Video) tea.Cmd {
+	states := store.EpisodeStates(show.ID)
+	seen := func(v stremio.Video) bool { return states[[2]int{season, v.Episode}].Watched }
+	aired := stremio.Aired(eps)
+	switch {
+	case len(aired) == 0 && !slices.ContainsFunc(eps, seen):
+		return toast(seasonLabel(season) + " hasn't aired yet")
+	case !slices.ContainsFunc(aired, func(v stremio.Video) bool { return !seen(v) }):
+		markSeason(show, sm, season, eps, false)
+		return toast(seasonLabel(season) + " marked unwatched")
+	}
+	markSeason(show, sm, season, eps, true)
+	return toast(seasonLabel(season) + " marked watched")
+}
+
 // markSeason sets a season watched or not, here and on the account.
 func markSeason(show stremio.Meta, sm stremio.SeriesMeta, season int, eps []stremio.Video, on bool) {
 	store.SetSeasonWatched(show, season, eps, on)
+	if on {
+		eps = stremio.Aired(eps)
+	}
 	if len(eps) == 0 {
 		return
 	}

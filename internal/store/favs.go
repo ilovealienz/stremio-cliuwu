@@ -17,8 +17,8 @@ func LoadFavs() FavouriteList {
 	return fl
 }
 
-func saveFavs(fl FavouriteList) {
-	_ = writeJSON(favsFile(), fl)
+func saveFavs(fl FavouriteList) error {
+	return writeJSON(favsFile(), fl)
 }
 
 // ToggleFav adds a favourite, or removes it if it is already there.
@@ -44,21 +44,24 @@ func ToggleFav(f Favourite) bool {
 	return true
 }
 
-func RemoveFav(idx int) {
+// RemoveFav goes by id and season, as a pull may have moved the list since
+// it was shown.
+func RemoveFav(f Favourite) {
 	favMu.Lock()
 	defer favMu.Unlock()
 	fl := LoadFavs()
-	if idx < 0 || idx >= len(fl.Items) {
+	i := slices.IndexFunc(fl.Items, func(x Favourite) bool { return x.ID == f.ID && x.Season == f.Season })
+	if i < 0 {
 		return
 	}
-	fl.Items = append(fl.Items[:idx], fl.Items[idx+1:]...)
+	fl.Items = slices.Delete(fl.Items, i, i+1)
 	saveFavs(fl)
 }
 
 // SyncFavs follows the account's Library: whole titles in add become
 // favourites, ids in drop stop being. Season favourites stay as they are.
-// It reports how many changed.
-func SyncFavs(add []Favourite, drop []string) int {
+// It reports how many changed, and whether that was saved.
+func SyncFavs(add []Favourite, drop []string) (int, error) {
 	favMu.Lock()
 	defer favMu.Unlock()
 	fl := LoadFavs()
@@ -75,10 +78,10 @@ func SyncFavs(add []Favourite, drop []string) int {
 			changed++
 		}
 	}
-	if changed > 0 {
-		saveFavs(fl)
+	if changed == 0 {
+		return 0, nil
 	}
-	return changed
+	return changed, saveFavs(fl)
 }
 
 // renameFav moves a whole-title favourite from one id to another, unless

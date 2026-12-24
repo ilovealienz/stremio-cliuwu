@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,23 +46,24 @@ func Aria2Found() bool {
 // whether the server takes ranges, which resuming needs. aria2c asks the
 // original link again for every connection, which for an addon's resolve link
 // means asking the addon each time.
-func probe(ctx context.Context, link string) (final, name string, size int64, ranges bool, err error) {
+//
+// It drops from headers what mustn't follow a redirect to another host.
+func probe(ctx context.Context, link string, headers map[string]string) (final, name string, size int64, ranges bool, err error) {
 	client := *downloadClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for hops := 0; hops < 10; hops++ {
 		req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
 		if err != nil {
-			return "", "", 0, false, err
+			return "", "", 0, false, linkErr(err)
 		}
 		req.Header.Set("User-Agent", downloadUA)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
 		req.Header.Set("Range", "bytes=0-0")
 		res, err := client.Do(req)
 		if err != nil {
-			var ue *url.Error
-			if errors.As(err, &ue) {
-				return "", "", 0, false, ue.Err // the URL can carry a debrid key
-			}
-			return "", "", 0, false, err
+			return "", "", 0, false, linkErr(err)
 		}
 		res.Body.Close()
 
@@ -70,6 +72,10 @@ func probe(ctx context.Context, link string) (final, name string, size int64, ra
 			loc, err := res.Location()
 			if err != nil {
 				return "", "", 0, false, fmt.Errorf("server said %s", res.Status)
+			}
+			if !strings.HasSuffix("."+loc.Hostname(), "."+req.URL.Hostname()) {
+				delete(headers, "Authorization")
+				delete(headers, "Cookie")
 			}
 			link = loc.String()
 			continue
@@ -137,7 +143,15 @@ func freePort() (int, error) {
 
 // startAria2 runs aria2c and hands it the link over RPC rather than on the
 // command line, where other users could read it.
-func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
+func startAria2(bin, dir, out, link string, headers map[string]string) (*aria2Proc, error) {
+	opts := map[string]any{"dir": dir, "out": out}
+	if len(headers) > 0 {
+		var hs []string
+		for k, v := range headers {
+			hs = append(hs, k+": "+v)
+		}
+		opts["header"] = hs
+	}
 	var lastErr error
 	for try := 0; try < 3; try++ { // the port can be taken before aria2c binds it
 		port, err := freePort()
@@ -156,6 +170,7 @@ func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
 			"--conf-path="+conf, "--enable-rpc", "--rpc-listen-port="+strconv.Itoa(port),
 			"--stop-with-process="+strconv.Itoa(os.Getpid()), "--quiet=true",
 			"--file-allocation=none", "--continue=true", "--auto-file-renaming=false", "--allow-overwrite=false",
+			"--follow-torrent=false", "--follow-metalink=false", // or a link to either starts what it names
 			"--max-connection-per-server="+strconv.Itoa(aria2Conns), "--split="+strconv.Itoa(aria2Conns), "--min-split-size=8M",
 			"--max-tries=5", "--retry-wait=2", "--connect-timeout=15", "--timeout=60", "--auto-save-interval=10",
 			"--user-agent="+downloadUA)
@@ -169,7 +184,7 @@ func startAria2(bin, dir, out, link string) (*aria2Proc, error) {
 		for i := 0; i < 50; i++ {
 			if _, err := p.call("aria2.getVersion"); err == nil {
 				os.Remove(conf)
-				raw, err := p.call("aria2.addUri", []string{link}, map[string]string{"dir": dir, "out": out})
+				raw, err := p.call("aria2.addUri", []string{link}, opts)
 				if err != nil || json.Unmarshal(raw, &p.gid) != nil {
 					p.kill()
 					return nil, fmt.Errorf("aria2c refused the download: %v", err)
@@ -305,7 +320,8 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		return errStopped
 	}
 
-	final, name, total, ranges, err := probe(ctx, dl.URL)
+	headers := maps.Clone(dl.Headers)
+	final, name, total, ranges, err := probe(ctx, dl.URL, headers)
 	if err != nil {
 		if ctx.Err() != nil {
 			return errStopped
@@ -313,10 +329,17 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		return err
 	}
 
+	if dl.isClip(total) {
+		return errClip
+	}
+
 	// Carry on only from the same file at the same size, on a server that
 	// takes ranges: this link, or a refetched one naming the same file.
 	// aria2c can't tell two files of one size apart.
 	pi, ok := readPartInfo(dl.Path)
+	if !ok && partHeld(dl.Path) {
+		return errHeld
+	}
 	same := ok && ranges && pi.Total == total && (pi.URL == dl.URL || pi.Name != "" && pi.Name == name && total > 0)
 	if !same {
 		deleteFiles(dl.Path)
@@ -335,9 +358,9 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 	d.mu.Lock()
 	dl.Done, dl.Total, dl.Resume = done, total, done > 0
 	d.mu.Unlock()
-	writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label, Name: name, Done: done})
+	writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label, Source: dl.Source, Name: name, Done: done})
 
-	p, err := startAria2(bin, filepath.Dir(dl.Path), filepath.Base(partPath(dl.Path)), final)
+	p, err := startAria2(bin, filepath.Dir(dl.Path), filepath.Base(partPath(dl.Path)), final, headers)
 	if err != nil {
 		return err
 	}
@@ -348,7 +371,7 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 	defer tick.Stop()
 	ticks := 0
 	save := func(n int64) {
-		writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label, Name: name, Done: n})
+		writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label, Source: dl.Source, Name: name, Done: n})
 	}
 	for {
 		select {
@@ -385,11 +408,16 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		switch st.Status {
 		case "complete":
 			p.stop()
-			if got := fileSize(partPath(dl.Path)); total > 0 && got != total {
+			got := fileSize(partPath(dl.Path))
+			if dl.isClip(got) {
+				deleteFiles(dl.Path)
+				return errClip
+			}
+			if total > 0 && got != total {
 				deleteFiles(dl.Path) // no resume file is left to carry on from
 				return fmt.Errorf("aria2c finished at %s of %s — enter to start again", FmtBytes(got), FmtBytes(total))
 			}
-			if err := os.Rename(partPath(dl.Path), dl.Path); err != nil {
+			if err := d.rename(dl); err != nil {
 				return err
 			}
 			os.Remove(infoPath(dl.Path))

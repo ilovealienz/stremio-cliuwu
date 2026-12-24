@@ -47,3 +47,16 @@ func TestCleanStringsReachesEverything(t *testing.T) {
 		t.Fatal("touched an unexported field")
 	}
 }
+
+func TestNamesAreOneLine(t *testing.T) {
+	d := MetaDetail{Name: "\nA\nB\r\n", Description: "one\ntwo", Genres: []string{"x\ny"}}
+	cleanStrings(reflect.ValueOf(&d))
+	if d.Name != "A B" || d.Description != "one\ntwo" || d.Genres[0] != "x y" {
+		t.Errorf("%q %q %q", d.Name, d.Description, d.Genres)
+	}
+	s := []Stream{{Name: "[RD+]\n4K", Title: "a\nb", Subtitles: []Subtitle{{ID: "a\nb"}}}}
+	cleanStrings(reflect.ValueOf(&s))
+	if s[0].Name != "[RD+]\n4K" || s[0].Title != "a\nb" || s[0].Subtitles[0].ID != "a b" {
+		t.Errorf("stream lines: %+v", s[0])
+	}
+}

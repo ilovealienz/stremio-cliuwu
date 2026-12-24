@@ -294,6 +294,8 @@ func (s *pickScreen) tick() tea.Cmd {
 
 func (s *pickScreen) Init() tea.Cmd { return s.tick() }
 
+func (s *pickScreen) resume() tea.Cmd { return s.tick() }
+
 func (s *pickScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case pickTickMsg:

@@ -183,6 +183,7 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			if !signedIn {
 				s.id = poster.NewAsyncID() // stops the code
 				s.link, s.qr = nil, ""
+				s.busy.stop()
 				return s, push(newPrompt("email", "you@example.com", "", func(email string) tea.Cmd {
 					if email == "" {
 						return nil
@@ -246,7 +247,8 @@ func (s *accountScreen) View() string {
 	return b.String()
 }
 
-var qrStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("0")).Background(lipgloss.Color("15"))
+// Exact black and white: palette colours 0 and 15 follow the terminal theme.
+var qrStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#000000")).Background(lipgloss.Color("#ffffff"))
 
 // qrBlock draws a QR code two rows to a line, dark on light so phones can read
 // it on a dark terminal too.
@@ -318,7 +320,7 @@ func firstSync() tea.Cmd {
 	return func() tea.Msg {
 		account.PullNow()
 		titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
-			return !account.Syncable(l.ID) || !account.Mine(l)
+			return !account.Handles(l.Type, l.ID) || !account.Mine(l)
 		})
 		if len(titles) > 0 {
 			return uploadAskMsg{titles}
@@ -332,9 +334,7 @@ func askUpload(titles []store.Local) tea.Cmd {
 	return push(newChoice("stremio account", msg, "upload", "not now", func() tea.Cmd {
 		addons := ctx.addons
 		return tea.Batch(toast("uploading…"), func() tea.Msg {
-			n, err := account.Upload(titles, func(l store.Local) []stremio.Video {
-				return stremio.GetSeriesMeta(addons, stremio.Meta{ID: l.ID, Type: l.Type, Name: l.Name, Source: l.Source, Base: l.Base}).Videos
-			})
+			n, err := account.Upload(titles, episodesFrom(addons))
 			if err != nil {
 				return toastMsg{text: "stremio: " + err.Error(), isErr: true}
 			}
@@ -358,11 +358,20 @@ func startSync() tea.Cmd {
 	}
 	addons := ctx.addons
 	return func() tea.Msg {
-		titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return !account.Syncable(l.ID) })
-		in, out, err := account.SyncNow(titles, func(l store.Local) []stremio.Video {
-			return stremio.GetSeriesMeta(addons, stremio.Meta{ID: l.ID, Type: l.Type, Name: l.Name, Source: l.Source, Base: l.Base}).Videos
-		})
+		in, out, err := syncNow(addons)
 		return syncedMsg{in, out, err}
+	}
+}
+
+func syncNow(addons []stremio.Addon) (in, out int, err error) {
+	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return !account.Handles(l.Type, l.ID) })
+	return account.SyncNow(titles, episodesFrom(addons))
+}
+
+// episodesFrom looks up a series' episode list for an upload.
+func episodesFrom(addons []stremio.Addon) func(store.Local) []stremio.Video {
+	return func(l store.Local) []stremio.Video {
+		return stremio.GetSeriesMeta(addons, stremio.Meta{ID: l.ID, Type: l.Type, Name: l.Name, Source: l.Source, Base: l.Base}).Videos
 	}
 }
 
@@ -378,27 +387,41 @@ func animeEpisodes(id string) []stremio.Video {
 }
 
 // signOut asks whether this account's titles stay on this device, as on a
-// shared one they shouldn't.
+// shared one they shouldn't. They go only once all of them are on the
+// account: a failed sync keeps them.
 func signOut() tea.Cmd {
 	tag := account.Current().Tag()
 	out := func(drop bool) func() tea.Cmd {
 		return func() tea.Cmd {
-			if err := account.SignOut(); err != nil {
-				return toastErr(err.Error())
+			if !drop {
+				if err := account.SignOut(); err != nil {
+					return toastErr(err.Error())
+				}
+				return tea.Batch(toast("signed out"), func() tea.Msg { return pulledMsg{} })
 			}
-			if drop {
-				store.DropAccount(tag)
+			addons := ctx.addons
+			return tea.Batch(toast("syncing before removing…"), func() tea.Msg {
+				_, _, err := syncNow(addons)
+				if err != nil || account.Waiting() > 0 {
+					return toastMsg{text: "couldn't sync, so nothing was removed and you're still signed in", isErr: true}
+				}
+				if err := account.SignOut(); err != nil {
+					return toastMsg{text: err.Error(), isErr: true}
+				}
+				store.DropAccount(tag, account.Syncable)
 				store.InvalidateInProgress()
-			}
-			return tea.Batch(toast("signed out"), func() tea.Msg { return pulledMsg{} })
+				return signedOutMsg{}
+			})
 		}
 	}
-	n := store.AccountTitles(tag)
+	n := store.AccountTitles(tag, account.Syncable)
 	if n == 0 {
 		return out(false)()
 	}
-	msg := fmt.Sprintf("also remove the %d titles synced with %s from this device? what you watched signed out stays.", n, account.Current().Email)
+	msg := fmt.Sprintf("also remove the %d titles synced with %s from this device? they're synced first. what you watched signed out stays.", n, account.Current().Email)
 	c := newChoice("sign out", msg, "remove", "keep", out(true), out(false))
 	c.defaultNo = true
 	return push(c)
 }
+
+type signedOutMsg struct{}

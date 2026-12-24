@@ -39,7 +39,9 @@ func TestFailedFlushIsRetried(t *testing.T) {
 	hist = &historyStore{}
 	defer func() { hist = old }()
 
-	// A directory where the file goes makes the rename fail.
+	// A directory where the file goes makes the rename fail. After the first
+	// read, which would move it aside.
+	LoadHistory()
 	os.MkdirAll(filepath.Join(histFile(), "x"), 0755)
 	SetSeasonWatched(stremio.Meta{ID: "tt8", Type: "series"}, 1, []stremio.Video{{ID: "tt8:1:1", Season: 1, Episode: 1}}, true)
 	hist.Flush()

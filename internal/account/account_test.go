@@ -3,8 +3,10 @@ package account
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -22,8 +24,13 @@ type fakeAPI struct {
 	items   map[string]json.RawMessage
 	calls   []string
 	puts    []map[string]any
-	errCode int // answer datastore calls with this error
+	errCode int    // answer datastore calls with this error
+	noMeta  bool   // datastoreMeta answers with an empty list
+	down    bool   // answer 503, as a proxy does when offline
+	busy    bool   // answer 429
+	broken  string // the title that always gets a 500
 	linkOK  bool
+	onGet   func() // runs once, as an item read is answered
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -34,6 +41,17 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
 	json.NewDecoder(r.Body).Decode(&body)
 	reply := func(v any) { json.NewEncoder(w).Encode(map[string]any{"result": v}) }
+	switch {
+	case f.down:
+		w.WriteHeader(503)
+		return
+	case f.busy:
+		w.WriteHeader(429)
+		return
+	case f.broken != "" && strings.Contains(string(body["ids"]), `"`+f.broken+`"`):
+		w.WriteHeader(500)
+		return
+	}
 	if f.errCode != 0 && strings.HasPrefix(method, "datastore") {
 		json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "nope", "code": f.errCode}})
 		return
@@ -60,10 +78,17 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				out = append(out, it)
 			}
 		}
+		if g := f.onGet; g != nil {
+			f.onGet = nil
+			g()
+		}
 		reply(out)
 	case "datastoreMeta":
 		out := [][2]any{}
 		for id, it := range f.items {
+			if f.noMeta {
+				break
+			}
 			var m struct {
 				MTime time.Time `json:"_mtime"`
 			}
@@ -123,6 +148,7 @@ func setup(t testing.TB) *fakeAPI {
 	setClock.Do(func() { now = func() time.Time { return time.Unix(0, clock.Load()).UTC() } })
 	mu.Lock()
 	plays, marks, lastErr = nil, nil, ""
+	unreadMarks = false
 	mu.Unlock()
 	expired.Store(false)
 	forgetSeen()
@@ -659,8 +685,8 @@ func TestFailedMarkKeepsOrder(t *testing.T) {
 	}
 	advance(retryIn[0])
 	Flush(2 * time.Second)
-	if n := f.putCount(); n != 2 {
-		t.Fatalf("%d pushes, want 2", n)
+	if n := f.putCount(); n != 1 { // both in one
+		t.Fatalf("%d pushes, want 1", n)
 	}
 	w, _ := decodeWatched(state(f.last(t))["watched"].(string), episodeIDs(tr.Videos))
 	if w[0] {
@@ -741,6 +767,32 @@ func TestSeasonMarkSkipsWatched(t *testing.T) {
 	if st := state(f.last(t)); st["video_id"] != "tt1:2:3" || st["timeOffset"] != 1.0 {
 		// a single mark of the current episode takes Next; this one is the season's
 		t.Logf("state %v", st)
+	}
+}
+
+// A tick puts a show in Continue Watching at the next episode, as the history
+// here does, but never moves one being resumed, nor back.
+func TestTickContinues(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	Mark(tr, []string{"tt1:1:3"}, true)
+	Flush(2 * time.Second)
+	it := f.last(t)
+	if st := state(it); st["video_id"] != "tt1:2:1" || st["timeOffset"] != 1.0 || it["temp"] != true {
+		t.Fatalf("after a tick: temp=%v %v", it["temp"], st)
+	}
+	Mark(tr, []string{"tt1:1:1"}, true)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:2:1" {
+		t.Errorf("an older tick moved it back: %v", st)
+	}
+	tr.VideoID = "tt1:2:1"
+	Progress(tr, 600, 1500, true)
+	Flush(2 * time.Second)
+	Mark(tr, []string{"tt1:2:2"}, true)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:2:1" || st["timeOffset"] != 600000.0 {
+		t.Errorf("a tick moved the resume point: %v", st)
 	}
 }
 
@@ -868,5 +920,109 @@ func TestWipeAll(t *testing.T) {
 		if m["removed"] != false || st["noNotif"] != true {
 			t.Fatalf("wipe touched the Library or other state: %v", m)
 		}
+	}
+}
+
+// A change waits out an expired sign-in for a new one to the same account,
+// and a spell offline however long, but not for another account.
+func TestQueueKeptUntilSent(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("tt57%d", runs)
+	f.items[id] = accItem(id, "movie", "2026-12-10T10:00:00.000Z", `{}`)
+	tr := Track{ShowID: id, VideoID: id, Name: "Film", Type: "movie"}
+	f.fail(1)
+	Library(tr, false)
+	Flush(time.Second)
+	if _, err := os.Stat(pendingFile()); err != nil {
+		t.Fatal("expiry lost the change")
+	}
+	f.fail(0)
+	f.mu.Lock()
+	f.down = true
+	f.mu.Unlock()
+	SignIn(Session{Key: "k"})
+	for range 6 {
+		Flush(time.Second)
+		advance(time.Hour)
+		wake()
+	}
+	f.mu.Lock()
+	f.down = false
+	f.mu.Unlock()
+	advance(time.Hour)
+	wake()
+	Flush(2 * time.Second)
+	if !strings.Contains(string(f.items[id]), `"removed":true`) {
+		t.Fatalf("change not sent after the outage: %s", f.items[id])
+	}
+
+	f.fail(1)
+	Library(tr, true)
+	Flush(time.Second)
+	f.fail(0)
+	SignIn(Session{Key: "other"})
+	Flush(time.Second)
+	if strings.Contains(string(f.items[id]), `"removed":false`) {
+		t.Error("one account's change went to another")
+	}
+}
+
+// A queue saved before the account was kept with it still loads.
+func TestOldQueueLoads(t *testing.T) {
+	setup(t)
+	os.WriteFile(pendingFile(), []byte(`[{"t":{"ShowID":"tt1","VideoID":"tt1","Type":"movie"},"all":true,"op":3}]`), 0600)
+	loadPending()
+	mu.Lock()
+	n := len(marks)
+	marks = nil
+	mu.Unlock()
+	os.Remove(pendingFile())
+	if n != 1 {
+		t.Errorf("%d marks loaded, want 1", n)
+	}
+}
+
+// A NaN or infinite time from the player would fail every push of its file.
+func TestBadTimesIgnored(t *testing.T) {
+	setup(t)
+	tr := Track{ShowID: "tt9", VideoID: "tt9", Name: "Film", Type: "movie"}
+	for _, v := range [][2]float64{{math.NaN(), 5400}, {60, math.NaN()}, {60, math.Inf(1)}} {
+		Progress(tr, v[0], v[1], false)
+	}
+	mu.Lock()
+	n := len(plays)
+	mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d plays kept from bad times", n)
+	}
+}
+
+// A stop still waiting to go up doesn't go to the next account signed in.
+func TestPlaysStayWithTheirAccount(t *testing.T) {
+	f := setup(t)
+	f.mu.Lock()
+	f.down = true
+	f.mu.Unlock()
+	Progress(Track{ShowID: "tt8", VideoID: "tt8", Name: "Film", Type: "movie"}, 600, 5400, true)
+	Flush(time.Second)
+	f.mu.Lock()
+	f.down = false
+	f.mu.Unlock()
+	SignIn(Session{Key: "other"})
+	advance(time.Hour)
+	wake()
+	Flush(time.Second)
+	if f.putCount() != 0 {
+		t.Error("the last account's progress went to this one")
+	}
+}
+
+// Stremio writes this when it played an episode with no episode list loaded.
+func TestTickOnFieldWithoutAnchor(t *testing.T) {
+	tr := show()
+	field, ok := setWatched(encodeWatched(nil, nil), tr.Videos, []string{"tt1:1:2"}, true)
+	if w, _ := decodeWatched(field, episodeIDs(tr.Videos)); !ok || !w[1] || w[0] {
+		t.Errorf("%q = %v, %v", field, w, ok)
 	}
 }

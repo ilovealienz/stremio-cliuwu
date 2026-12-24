@@ -27,7 +27,7 @@ var cur atomic.Pointer[Session]
 // Load reads the saved session, if there is one.
 func Load() {
 	var s Session
-	b, err := os.ReadFile(sessionFile())
+	b, err := store.ReadHeld(sessionFile()) // not moved aside: that would sign out for good
 	if err == nil && json.Unmarshal(b, &s) == nil && s.Key != "" {
 		cur.Store(&s)
 		store.SetOwner(s.Tag())
@@ -72,9 +72,18 @@ func SignIn(s Session) error {
 	}
 	expired.Store(false)
 	forgetSeen()
-	dropPending()
+	other := Current().Tag() != s.Tag()
+	if other {
+		dropPending() // made with another account
+	}
 	cur.Store(&s)
 	store.SetOwner(s.Tag())
+	if other {
+		loadPending() // what waited when this one was last signed in
+	}
+	if !held() {
+		wake()
+	}
 	return nil
 }
 

@@ -81,6 +81,20 @@ func TestHistoryDeleteFollowsSetting(t *testing.T) {
 	}
 }
 
+// A library with nothing finished is in the list too.
+func TestRemoveTitleCountsEntries(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}})
+	for n, want := range map[int]string{0: "remove Pack?", 3: "remove Pack and all 3 of its entries?"} {
+		s := newHistoryScreen()
+		s.grouped, s.shows = true, []store.ShowSummary{{Name: "Pack", Type: "other", Episodes: n}}
+		s.list.SetItems([]Item{{Label: "Pack"}})
+		_, cmd := s.Update(key("d"))
+		if got := cmd().(pushMsg).s.(*confirmScreen).message; got != want {
+			t.Errorf("%d files: %q", n, got)
+		}
+	}
+}
+
 func TestUploadOffer(t *testing.T) {
 	msg := askUpload(make([]store.Local, 2))()
 	c, ok := msg.(pushMsg).s.(*confirmScreen)

@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"rsc.io/qr"
 
 	"stremio-cliuwu/internal/account"
@@ -36,6 +38,18 @@ func TestQRBlockMatchesCode(t *testing.T) {
 				t.Fatalf("module %d,%d = %q, want %q", x, row, r, want)
 			}
 		}
+	}
+}
+
+// Palette colours follow the terminal theme, which can leave too little
+// contrast for a phone to read the code.
+func TestQRBlockIsBlackOnWhite(t *testing.T) {
+	old := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(old)
+	out := qrBlock("https://link.stremio.com/AB12")
+	if !strings.Contains(out, "38;2;0;0;0") || !strings.Contains(out, "48;2;255;255;255") {
+		t.Fatalf("not exact black on white: %q", out[:min(len(out), 60)])
 	}
 }
 
@@ -105,5 +119,16 @@ func TestAccountRowsInSettings(t *testing.T) {
 	s.rebuild()
 	if i := s.list.Selected(); s.rows[i].label != "sign in" {
 		t.Errorf("cursor on %q after signing out", s.rows[i].label)
+	}
+}
+
+// A code arriving while help covers the screen still reaches it.
+func TestLinkReachesCoveredScreen(t *testing.T) {
+	s := newAccountScreen()
+	s.id = 7
+	a := &app{stack: []screen{&menuScreen{}, s, &menuScreen{}}}
+	a.Update(linkMsg{id: 7, link: account.Link{Code: "AB12", URL: "https://link.stremio.com/AB12", Expires: time.Now().Add(time.Minute)}})
+	if s.link == nil || s.link.Code != "AB12" {
+		t.Fatal("the code went to the screen on top")
 	}
 }

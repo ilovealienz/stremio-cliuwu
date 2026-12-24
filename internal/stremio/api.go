@@ -2,6 +2,7 @@ package stremio
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +24,8 @@ const (
 )
 
 var HTTPClient = &http.Client{
-	Timeout: 15 * time.Second,
+	Timeout:       15 * time.Second,
+	CheckRedirect: Redirect,
 	Transport: &http.Transport{
 		Proxy: http.ProxyFromEnvironment, // a Transport of our own drops this default
 		DialContext: (&net.Dialer{
@@ -36,6 +37,19 @@ var HTTPClient = &http.Client{
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     90 * time.Second, // unset kept every addon's connection open all session
 	},
+}
+
+// Redirect follows up to ten redirects, as Go does, but without telling the
+// next host where from: the URL can carry a key. A Referer that was asked for
+// stays.
+func Redirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[0].Header.Get("Referer") == "" {
+		req.Header.Del("Referer")
+	}
+	return nil
 }
 
 // HTTPError is a response with an error status.
@@ -53,7 +67,7 @@ func GetJSON(u string, out any) error { return GetJSONTimeout(u, out, 0) }
 func GetJSONTimeout(u string, out any, timeout time.Duration) error {
 	req, err := http.NewRequest("GET", u, nil)
 	if err != nil {
-		return err
+		return CleanErr(err)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/json, text/plain, */*")
@@ -101,7 +115,7 @@ func GetJSONTimeout(u string, out any, timeout time.Duration) error {
 		return nil
 	}
 	if errors.Is(err, errTooBig) {
-		return fmt.Errorf("reply over %d MB — not a normal addon answer", maxResponse>>20)
+		return errTooBig
 	}
 	return err
 }
@@ -111,11 +125,17 @@ func GetJSONTimeout(u string, out any, timeout time.Duration) error {
 // end would otherwise fill memory until the timeout.
 const maxResponse = 16 << 20
 
-var errTooBig = errors.New("reply too big")
+// maxValues caps the values in a reply, counted by its commas. A stream takes
+// hundreds of bytes once read but can be sent in two, so 16 MB of tiny ones
+// took over 3 GB.
+const maxValues = 500_000
+
+var errTooBig = errors.New("reply too big — not a normal addon answer")
 
 type capped struct {
-	r    io.Reader
-	left int64
+	r      io.Reader
+	left   int64
+	commas int
 }
 
 func (c *capped) Read(p []byte) (int, error) {
@@ -127,6 +147,9 @@ func (c *capped) Read(p []byte) (int, error) {
 	}
 	n, err := c.r.Read(p)
 	c.left -= int64(n)
+	if c.commas += bytes.Count(p[:n], []byte(",")); c.commas > maxValues {
+		return 0, errTooBig
+	}
 	return n, err
 }
 
@@ -215,6 +238,13 @@ func RetryStreams(addons []Addon, mediaType, videoID string) ([]Stream, int) {
 	return GetStreams(addons, mediaType, videoID)
 }
 
+// RetryAllStreams is RetryStreams for when nothing playable came back, so the
+// addons that timed out are asked again too.
+func RetryAllStreams(addons []Addon, mediaType, videoID string) ([]Stream, int) {
+	ForgetDownAddons()
+	return RetryStreams(addons, mediaType, videoID)
+}
+
 // ClearCaches forgets every addon response: catalogs, searches, series,
 // metas, subtitles and streams.
 func ClearCaches() {
@@ -246,8 +276,7 @@ func GetStreams(addons []Addon, mediaType, videoID string) ([]Stream, int) {
 		if base == "" {
 			continue
 		}
-		// Localhost addons are only reachable from inside the Stremio app.
-		if strings.HasPrefix(base, "http://127.") || strings.HasPrefix(base, "http://localhost") {
+		if stremioServer(base) {
 			continue
 		}
 		usable = append(usable, a)
@@ -275,7 +304,7 @@ func GetStreams(addons []Addon, mediaType, videoID string) ([]Stream, int) {
 		wg.Add(1)
 		go func(i int, a Addon) {
 			defer wg.Done()
-			u := Resource(addonBase(a), fmt.Sprintf("/stream/%s/%s.json", mediaType, url.PathEscape(videoID)))
+			u := Resource(addonBase(a), fmt.Sprintf("/stream/%s/%s.json", url.PathEscape(mediaType), url.PathEscape(videoID)))
 			streams, ok := fetchStreams(key, addonBase(a), u)
 			results[i], failed[i] = streams, !ok
 		}(i, a)

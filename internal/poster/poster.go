@@ -217,10 +217,10 @@ func boxScale(src image.Image, w, h int) *image.RGBA {
 	if sw == 0 || sh == 0 || w == 0 || h == 0 {
 		return dst
 	}
-	xs := make([]int, w+1) // column x covers source columns xs[x]..xs[x+1]
+	xs := make([][2]int, w) // the source columns each column covers, one at least
 	for x := range w {
-		xs[x] = x * sw / w
-		xs[x+1] = max((x+1)*sw/w, xs[x]+1)
+		x0 := x * sw / w
+		xs[x] = [2]int{x0, max((x+1)*sw/w, x0+1)}
 	}
 	row := make([]float32, sw*3)
 	acc := make([]float32, w*3)
@@ -232,7 +232,7 @@ func boxScale(src image.Image, w, h int) *image.RGBA {
 			linearRow(src, sb.Min.Y+sy, row)
 			for x := range w {
 				var r, g, b float32
-				for i := xs[x] * 3; i < xs[x+1]*3; i += 3 {
+				for i := xs[x][0] * 3; i < xs[x][1]*3; i += 3 {
 					r += row[i]
 					g += row[i+1]
 					b += row[i+2]
@@ -243,7 +243,7 @@ func boxScale(src image.Image, w, h int) *image.RGBA {
 			}
 		}
 		for x := range w {
-			n := float32((y1 - y0) * (xs[x+1] - xs[x]))
+			n := float32((y1 - y0) * (xs[x][1] - xs[x][0]))
 			i := dst.PixOffset(x, y)
 			dst.Pix[i+0] = toSRGB(acc[x*3] / n)
 			dst.Pix[i+1] = toSRGB(acc[x*3+1] / n)

@@ -109,6 +109,10 @@ func ShowHistoryItem(sh store.ShowSummary) Item {
 	sub := "film"
 	switch {
 	case sh.Type == "movie":
+	case sh.Ticked:
+		sub = "ticked on your account"
+	case sh.Episodes == 0:
+		sub = "none watched"
 	case sh.Episodes == 1:
 		sub = "1 " + noun
 	default:

@@ -57,7 +57,7 @@ func TestStalledDownloadFails(t *testing.T) {
 	srv := dripServer(t, 1<<20, 64<<10, 256<<10, 0)
 	path := filepath.Join(t.TempDir(), "ep.mkv")
 	d := testDownloader(t)
-	d.Add("ep", srv.URL+"/ep.mkv", path)
+	d.Add("ep", srv.URL+"/ep.mkv", path, Source{})
 
 	dl := waitSettled(t, d)
 	if dl.State != Failed || !errors.Is(dl.Err, errStalled) {
@@ -77,7 +77,7 @@ func TestSlowDownloadIsNotStalled(t *testing.T) {
 	srv := dripServer(t, 640<<10, 16<<10, 0, 50*time.Millisecond) // 2s, past the timeout
 	path := filepath.Join(t.TempDir(), "ep.mkv")
 	d := testDownloader(t)
-	d.Add("ep", srv.URL+"/ep.mkv", path)
+	d.Add("ep", srv.URL+"/ep.mkv", path, Source{})
 
 	if dl := waitSettled(t, d); dl.State != Done {
 		t.Fatalf("got %v (%v), want done", dl.State, dl.Err)

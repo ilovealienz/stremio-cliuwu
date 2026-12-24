@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,5 +93,57 @@ func TestAutoFetchCrossesSeasonsWhenOn(t *testing.T) {
 				t.Errorf("picked %q for %q", m.pick.Name, m.target.VideoID)
 			}
 		}
+	}
+}
+
+// slowOnce never answers the first request, then does.
+type slowOnce struct{ hits atomic.Int32 }
+
+func (s *slowOnce) RoundTrip(r *http.Request) (*http.Response, error) {
+	if s.hits.Add(1) == 1 {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	rec := httptest.NewRecorder()
+	rec.WriteString(`{"streams":[{"name":"x","url":"http://x/1"}]}`)
+	return rec.Result(), nil
+}
+
+// With nothing to play, a retry asks an addon that timed out again rather
+// than skipping it as down.
+func TestRetryAsksTimedOutAddon(t *testing.T) {
+	savedDelays, savedTransport, savedTimeout, savedCtx := streamRetryDelays, stremio.HTTPClient.Transport, stremio.HTTPClient.Timeout, ctx
+	t.Cleanup(func() {
+		streamRetryDelays, stremio.HTTPClient.Transport, stremio.HTTPClient.Timeout, ctx = savedDelays, savedTransport, savedTimeout, savedCtx
+		stremio.ClearCaches()
+	})
+	streamRetryDelays = []time.Duration{time.Millisecond}
+	stremio.HTTPClient.Timeout = 200 * time.Millisecond
+	ctx = &appCtx{cfg: &store.Config{}, player: player.New(store.Config{}), addons: []stremio.Addon{{
+		TransportURL: "http://slow.test/manifest.json",
+		Manifest:     stremio.Manifest{Name: "slow", Resources: []any{"stream"}}}}}
+	aired := "2020-01-01T00:00:00.000Z"
+	q := &stremio.EpQueue{Season: 1, Episodes: []stremio.Video{
+		{ID: "tt7:1:1", Season: 1, Episode: 1, Released: aired},
+		{ID: "tt7:1:2", Season: 1, Episode: 2, Released: aired},
+	}}
+
+	stremio.ClearCaches()
+	stremio.HTTPClient.Transport = &slowOnce{}
+	if m := autoFetch(player.PlayRequest{Queue: q}, false)().(autoPickMsg); m.why != "" {
+		t.Errorf("autoplay: %s", m.why)
+	}
+
+	stremio.ClearCaches()
+	stremio.HTTPClient.Transport = &slowOnce{}
+	s := newStreamScreen(store.StreamTarget{MediaType: "series", VideoID: "tt7:1:2", Queue: q})
+	s.Update(s.fetch(stremio.GetStreams)())
+	if !s.retrying {
+		t.Fatal("not retrying")
+	}
+	_, cmd := s.Update(streamsRetryMsg{id: s.id})
+	s.Update(cmd())
+	if len(s.streams) != 1 {
+		t.Errorf("stream list: %d streams after the retry", len(s.streams))
 	}
 }

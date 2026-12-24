@@ -30,6 +30,18 @@ func TestFormatHelpers(t *testing.T) {
 	golden(t, "format_helpers", out)
 }
 
+func TestKindTag(t *testing.T) {
+	for _, c := range [][3]string{{"library", "library", "[library]"}, {"", "tv", "[tv]"}, {"other", "", "[library]"},
+		{"series", "series", "[show]"}, {"", "", "[?]"}} {
+		if got := stripANSI(kindTag(c[0], c[1])); got != c[2] {
+			t.Errorf("kindTag(%q, %q) = %s, want %s", c[0], c[1], got, c[2])
+		}
+	}
+	if w := lipgloss.Width(kindTag(strings.Repeat("long", 20), "")); w > 14 {
+		t.Errorf("%d columns", w)
+	}
+}
+
 func TestFitLine(t *testing.T) {
 	line := "  " + stSub.Render("a fairly long header line that needs trimming")
 	if fitLine(line, 0) != line {

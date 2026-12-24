@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,7 +76,60 @@ func writeJSON(path string, v any) error {
 // watched; for addons.json it loses the addon urls, which carry the debrid
 // keys and are not recoverable from anywhere else.
 func WriteAtomic(path string, b []byte, perm os.FileMode) error {
+	err := writeAtomic(path, b, perm)
+	saveResult(path, err)
+	return err
+}
+
+var (
+	saveMu       sync.Mutex
+	unsaved      = map[string]bool{} // files whose last save failed
+	onSaveFailed func(text string)
+)
+
+// OnSaveFailed sets f to be told, once per file until it saves again.
+func OnSaveFailed(f func(text string)) {
+	saveMu.Lock()
+	onSaveFailed = f
+	saveMu.Unlock()
+}
+
+func saveResult(path string, err error) {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if err == nil {
+		delete(unsaved, path)
+		return
+	}
+	if !unsaved[path] && onSaveFailed != nil {
+		onSaveFailed(SaveError(path, err))
+	}
+	unsaved[path] = true
+}
+
+// SaveError says a save failed without the temporary file's long path.
+func SaveError(path string, err error) string {
+	var pe *os.PathError
+	var le *os.LinkError
+	switch {
+	case errors.As(err, &pe):
+		err = pe.Err
+	case errors.As(err, &le):
+		err = le.Err
+	}
+	return fmt.Sprintf("couldn't save %s: %v", filepath.Base(path), err)
+}
+
+func writeAtomic(path string, b []byte, perm os.FileMode) error {
 	os.MkdirAll(filepath.Dir(path), 0700)
+	quarantineMu.Lock()
+	kept := unread[path]
+	quarantineMu.Unlock()
+	if kept {
+		if err := quarantine(path); err != nil {
+			return err // still held: saving now would lose what's in it
+		}
+	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
@@ -111,14 +165,46 @@ func WriteAtomic(path string, b []byte, perm os.FileMode) error {
 	return nil
 }
 
-func readJSON(path string, v any) error {
+// ReadHeld reads a file another program may have open for a while.
+func ReadHeld(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
+	// Windows can refuse for a moment while a save replaces the file, and for
+	// longer while a virus scan or a backup has it.
+	tries := 5
+	if runtime.GOOS == "windows" {
+		tries = 100
+	}
+	for i := 0; i < tries && err != nil && !errors.Is(err, os.ErrNotExist); i++ {
+		time.Sleep(20 * time.Millisecond)
+		b, err = os.ReadFile(path)
+	}
+	return b, err
+}
+
+// ReadFile reads one of our files. One that's there but can't be read, as
+// after a run with sudo, is moved aside like a damaged one.
+func ReadFile(path string) ([]byte, error) {
+	b, err := ReadHeld(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			Quarantine(path)
+		}
+		return nil, err
+	}
+	quarantineMu.Lock()
+	delete(unread, path)
+	quarantineMu.Unlock()
+	return bytes.TrimPrefix(b, []byte("\ufeff")), nil // Notepad and PowerShell add one
+}
+
+func readJSON(path string, v any) error {
+	b, err := ReadFile(path)
 	if err != nil {
 		return err
 	}
 	err = json.Unmarshal(b, v)
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) {
+	if errors.As(err, &typeErr) && typeErr.Field != "" {
 		// A field whose type changed between versions: every other field
 		// still loaded, so keep them rather than reset the file.
 		return nil
@@ -133,16 +219,30 @@ var (
 	quarantineMu sync.Mutex
 	quarantined  []string
 	onQuarantine func(name string)
+	unread       = map[string]bool{} // couldn't be read or moved aside: still holds what was saved
 )
 
 // Quarantine moves a file that won't parse aside, so the next save doesn't
 // overwrite the only copy with an empty one.
-func Quarantine(path string) {
+func Quarantine(path string) { quarantine(path) }
+
+func quarantine(path string) error {
 	moved := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
-	if os.Rename(path, moved) != nil {
-		return
+	err := os.Rename(path, moved)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+		moved = ""
 	}
 	quarantineMu.Lock()
+	if err != nil {
+		unread[path] = true
+	} else {
+		delete(unread, path)
+	}
+	if err != nil || moved == "" {
+		quarantineMu.Unlock()
+		return err
+	}
 	f := onQuarantine
 	if f == nil {
 		quarantined = append(quarantined, filepath.Base(moved))
@@ -151,6 +251,7 @@ func Quarantine(path string) {
 	if f != nil {
 		f(filepath.Base(moved))
 	}
+	return nil
 }
 
 // OnQuarantine hands over the files moved so far and sets f to be told of
@@ -179,7 +280,7 @@ var winEnvVar = regexp.MustCompile(`%([A-Za-z_][A-Za-z0-9_]*)%`)
 // ~, $HOME style variables, and on Windows %USERPROFILE% style ones, which
 // os.ExpandEnv doesn't understand.
 func ExpandPath(p string) string {
-	p = strings.TrimSpace(p)
+	p = strings.Trim(strings.TrimSpace(p), `"`) // Windows' Copy as path adds quotes
 	if p == "" {
 		return ""
 	}

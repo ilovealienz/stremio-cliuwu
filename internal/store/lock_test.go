@@ -2,6 +2,8 @@ package store
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -25,4 +27,17 @@ func TestLockInstance(t *testing.T) {
 		t.Fatalf("lock after unlock: %v", err)
 	}
 	UnlockInstance()
+}
+
+func TestLockClearsUpCutShortSaves(t *testing.T) {
+	left := filepath.Join(DataDir(), ".tmp-123")
+	os.MkdirAll(DataDir(), 0700)
+	os.WriteFile(left, []byte("{"), 0600)
+	if err := LockInstance(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(UnlockInstance)
+	if _, err := os.Stat(left); err == nil {
+		t.Error("still there")
+	}
 }

@@ -23,6 +23,7 @@ type menuEntry struct {
 }
 
 type menuScreen struct {
+	moved bool // a key has been pressed, so the cursor is yours
 	baseScreen
 	list    listModel
 	entries []menuEntry
@@ -48,7 +49,12 @@ func (s *menuScreen) Init() tea.Cmd { return s.fetchTargetInfo() }
 // synopsis. Deleting a history entry changes what w resumes, and without this
 // the new target sat there with a title and no summary until something else
 // happened to trigger a fetch.
-func (s *menuScreen) syncInfo() tea.Cmd { return s.fetchTargetInfo() }
+func (s *menuScreen) syncInfo() tea.Cmd {
+	if s.panel.epKey != s.fetched {
+		s.fetched = "" // the answer went to another screen
+	}
+	return s.fetchTargetInfo()
+}
 
 // fetchTargetInfo loads the synopsis for whatever w would resume, once per
 // title. Returns nil when the panel already has the right one, so this can be
@@ -270,7 +276,7 @@ func (s *menuScreen) rebuild() {
 	searchable := len(stremio.SearchCatalogs(ctx.addons))
 	s.entries = append(s.entries,
 		menuEntry{key: "/", label: "search", sub: fmt.Sprintf("%d searchable catalog(s)", searchable),
-			open: func() tea.Cmd { return push(searchPrompt()) }},
+			open: func() tea.Cmd { return push(searchPrompt("", false)) }},
 		spacer(),
 
 		section("yours"),
@@ -330,6 +336,10 @@ func (s *menuScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		// comes back empty. Clearing the key lets it run again now there's
 		// something to ask.
 		s.fetched = ""
+		if !s.moved { // the rows just loaded pushed it down
+			s.list.cursor = 0
+			s.list.clampCursor()
+		}
 		return s, s.fetchTargetInfo()
 
 	case targetInfoMsg:
@@ -353,6 +363,7 @@ func (s *menuScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, s.fetchTargetInfo()
 
 	case tea.KeyMsg:
+		s.moved = true
 		// Numbers open a panel entry directly, so there's no second cursor to
 		// move around and no focus to switch between halves.
 		if k := m.String(); len(k) == 1 && k[0] >= '1' && k[0] <= '9' && s.panel.On() {
@@ -410,7 +421,7 @@ func resumeScreen(e store.HistoryEntry) screen {
 
 	// Episode number, not season: a special sits in season 0 and would
 	// otherwise be resumed as if it were a film.
-	if e.Type == "series" && e.Episode > 0 {
+	if e.Type == "series" && (e.Episode > 0 || e.Season > 0) {
 		s := newSeasonScreen(m, e.Season)
 		s.autoEpisode = e.Episode
 		s.autoResume = e.Position
@@ -421,7 +432,9 @@ func resumeScreen(e store.HistoryEntry) screen {
 	// content, so go back to the list rather than to a stream picker that
 	// would ask an addon about a file id and get nothing.
 	if e.Type == "other" {
-		return newFileListScreen(m)
+		s := newFileListScreen(m)
+		s.last = e
+		return s
 	}
 
 	videoID := e.ID

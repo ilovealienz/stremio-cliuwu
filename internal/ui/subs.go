@@ -79,6 +79,14 @@ func (s *subsScreen) Init() tea.Cmd {
 	)
 }
 
+// resume asks again for subtitles that were still loading.
+func (s *subsScreen) resume() tea.Cmd {
+	if s.loaded {
+		return nil
+	}
+	return s.Init()
+}
+
 func (s *subsScreen) Footer() string {
 	pairs := [][2]string{{"enter", "try"}, {"0-9", "jump"}}
 	if len(s.langs) > 2 {
@@ -201,7 +209,7 @@ func (s *subsScreen) langBar() string {
 func (s *subsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case subsLoadedMsg:
-		if m.id != s.id {
+		if m.id != s.id || s.loaded {
 			return s, nil
 		}
 		s.busy.stop()

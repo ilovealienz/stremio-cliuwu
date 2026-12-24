@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,6 +231,9 @@ func (l *listModel) move(d int) {
 	}
 
 	target := l.cursor + d
+	if l.Wrap && d == -1 && l.selectableAt(l.cursor) && !slices.ContainsFunc(l.view[:l.cursor], func(i int) bool { return l.items[i].selectable() }) {
+		target, l.cursor = -1, 0 // only section labels above
+	}
 	switch {
 	case target < 0:
 		if l.Wrap && l.cursor == 0 && d == -1 {

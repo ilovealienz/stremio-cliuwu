@@ -72,7 +72,42 @@ func RemoveAddonRef(idx int) {
 		return
 	}
 	al.Items = append(al.Items[:idx], al.Items[idx+1:]...)
-	SaveAddonRefs(al)
+	if SaveAddonRefs(al) == nil {
+		ForgetRemoved(al)
+	}
+}
+
+// ForgetRemoved drops the urls of addons no longer in al from favourites and
+// history, since they can carry keys. The titles stay, and open through
+// whichever addon has them.
+func ForgetRemoved(al stremio.AddonList) {
+	bases := al.Bases()
+
+	favMu.Lock()
+	fl := LoadFavs()
+	changed := false
+	for i := range fl.Items {
+		if b := &fl.Items[i].Base; *b != "" && !bases[*b] {
+			*b, changed = "", true
+		}
+	}
+	if changed {
+		saveFavs(fl)
+	}
+	favMu.Unlock()
+
+	hist.mu.Lock()
+	hist.load()
+	changed = false
+	for _, sh := range hist.data.Shows {
+		if sh.Base != "" && !bases[sh.Base] {
+			sh.Base, changed = "", true
+		}
+	}
+	if changed {
+		hist.touch()
+	}
+	hist.mu.Unlock()
 }
 
 func ToggleAddonRef(idx int) {

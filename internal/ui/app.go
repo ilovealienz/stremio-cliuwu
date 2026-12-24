@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"stremio-cliuwu/internal/account"
 	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/store"
@@ -287,16 +288,19 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.stack = a.stack[:len(a.stack)-1]
 		}
 		a.resize()
-		return a, tea.Batch(a.refreshTop(), pullCmd())
+		return a, tea.Batch(a.returnToTop(), pullCmd())
 
 	case popRootMsg:
 		clear(a.stack[1:])
 		a.stack = a.stack[:1]
 		a.resize()
-		return a, tea.Batch(a.refreshTop(), pullCmd())
+		return a, tea.Batch(a.returnToTop(), pullCmd())
 
 	case pulledMsg:
 		return a, a.refreshTop()
+
+	case signedOutMsg:
+		return a, tea.Batch(a.refreshTop(), toast("signed out · this account's titles removed"))
 
 	case syncedMsg:
 		syncing.Store(false)
@@ -333,6 +337,17 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, cmd
 
+	case linkMsg, linkPollMsg, linkReadMsg, signedInMsg:
+		// The sign-in goes on under help or a prompt.
+		for i, sc := range a.stack {
+			if as, ok := sc.(*accountScreen); ok {
+				next, cmd := as.Update(msg)
+				a.stack[i] = next
+				return a, cmd
+			}
+		}
+		return a, nil
+
 	case themeChangedMsg:
 		for _, sc := range a.stack {
 			if r, ok := sc.(rebuildable); ok {
@@ -356,9 +371,10 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		ctx.refs, ctx.addons = m.refs, m.addons
 		metaAddons.Store(&m.addons)
+		account.AddonsChanged()
 		// An edited addon url or a newly enabled addon should be asked straight away.
-		stremio.ClearStreams()
-		stremio.CacheSubs.Clear()
+		// So should one put back, for details nobody had while it was gone.
+		stremio.ClearCaches()
 		for _, sc := range a.stack {
 			if r, ok := sc.(rebuildable); ok {
 				r.rebuild()
@@ -442,6 +458,9 @@ func (a *app) globalKey(k tea.KeyMsg) (tea.Cmd, bool) {
 	case "S":
 		// Global on purpose: you realise you want subtitles a minute into an
 		// episode, by which point the stream list is several screens back.
+		if _, open := a.top().(*subsScreen); open {
+			return nil, false
+		}
 		if now := ctx.player.Now(); now != nil {
 			return push(newSubsScreen(now.Label, stremio.SubsQuery{
 				MediaType: now.MediaType,
@@ -514,11 +533,6 @@ func (a *app) refreshTop() tea.Cmd {
 	if r, ok := a.top().(rebuildable); ok {
 		r.rebuild()
 	}
-	if r, ok := a.top().(resumable); ok {
-		if cmd := r.resume(); cmd != nil {
-			return cmd
-		}
-	}
 	// Panels are refreshed too: a screen that was skipped past on the way in
 	// never got to load its own info, and one that sat buried may be showing
 	// something stale.
@@ -526,6 +540,20 @@ func (a *app) refreshTop() tea.Cmd {
 		return r.syncInfo()
 	}
 	return nil
+}
+
+// returnToTop is refreshTop for a screen that was just uncovered, whose load
+// may have answered while another screen had the messages.
+func (a *app) returnToTop() tea.Cmd {
+	if r, ok := a.top().(resumable); ok {
+		if cmd := r.resume(); cmd != nil {
+			if rb, ok := a.top().(rebuildable); ok {
+				rb.rebuild()
+			}
+			return cmd
+		}
+	}
+	return a.refreshTop()
 }
 
 // quitCmd confirms first when something is playing, since quitting takes mpv

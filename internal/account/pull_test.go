@@ -78,7 +78,7 @@ func TestPull(t *testing.T) {
 	}
 
 	// Our own push isn't read back; someone else's change is.
-	putItem("k", accItem(film, "movie", "2030-01-01T00:00:00.000Z", `{}`))
+	putItem("k", accItem(film, "movie", "2030-01-01T00:00:00.000Z", `{}`), nil)
 	Pull(true)
 	if f.count("datastoreGet") != gets {
 		t.Fatal("our own push read back")
@@ -120,7 +120,8 @@ func TestToRemote(t *testing.T) {
 	}{
 		{"resume", "series", `{"timeOffset":600000,"duration":1440000,"video_id":"tt1:1:2"}`, 600, true, false},
 		{"up next marker", "series", `{"timeOffset":1,"timesWatched":1,"duration":1440000,"video_id":"tt1:1:3"}`, 0, true, false},
-		{"film watched", "movie", `{"flaggedWatched":1,"video_id":"tt1"}`, 0, false, true},
+		{"film watched", "movie", `{"timesWatched":1,"video_id":"tt1"}`, 0, true, true},
+		{"film unticked on stremio", "movie", `{"flaggedWatched":1,"video_id":"tt1"}`, 0, false, false},
 		{"never played", "movie", `{"timeOffset":0}`, 0, false, false},
 		{"status clip", "series", `{"timeOffset":4000,"duration":30000,"video_id":"tt1:1:2"}`, 0, false, false},
 	}
@@ -150,6 +151,14 @@ func TestToRemote(t *testing.T) {
 	}
 	if _, ok := toRemote(accItem("tt1", "movie", "", `{}`)); ok {
 		t.Error("item with no change time used")
+	}
+	// Other apps save an addon's texts as they came.
+	raw := strings.Replace(string(accItem("tt1", "movie", mt, `{}`)), `"N tt1"`, `"\u001b]0;x\u0007Film\nTwo"`, 1)
+	if r, ok := toRemote(json.RawMessage(raw)); !ok || r.Name != "]0;xFilm Two" {
+		t.Errorf("name %q", r.Name)
+	}
+	if _, ok := toRemote(accItem("tt1", "series", mt, `{"video_id":"tt1\u001b[2J:1:1"}`)); ok {
+		t.Error("an id with an escape code used")
 	}
 }
 
@@ -292,6 +301,32 @@ func TestPullSkipsPending(t *testing.T) {
 	Pull(true)
 	if favsFor(id) != 0 {
 		t.Fatal("pulled over a change still to go up")
+	}
+	mu.Lock()
+	marks = nil // given up on
+	mu.Unlock()
+	Pull(true)
+	if favsFor(id) != 1 {
+		t.Fatal("an item skipped while its change waited is never read again")
+	}
+}
+
+// An empty list from the server is a bad answer, not an emptied account.
+func TestEmptyListKeepsSeen(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("tt74%d", runs)
+	f.items[id] = accItem(id, "movie", time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z"), `{}`)
+	Pull(true)
+	gets := f.count("datastoreGet")
+	f.noMeta = true
+	if _, err := Pull(true); err == nil {
+		t.Error("an empty list was taken")
+	}
+	f.noMeta = false
+	Pull(true)
+	if f.count("datastoreGet") != gets {
+		t.Error("everything was read again after an empty list")
 	}
 }
 
@@ -454,7 +489,7 @@ func TestManualSync(t *testing.T) {
 	}
 	in, out, err := SyncNow([]store.Local{{ID: id, Name: "Film", Type: "movie", At: time.Now().Unix(), MovieWatched: true}},
 		func(store.Local) []stremio.Video { return nil })
-	if err != nil || in != 2 || out != 3 { // in: other and its Library favourite; out: the upload, Library and the delete
+	if err != nil || in != 3 || out != 3 { // in: other, and both Library favourites; out: the upload, Library and the delete
 		t.Errorf("SyncNow = %d in, %d out, %v", in, out, err)
 	}
 	if it := state(f.last(t)); f.putCount() != 3 {
@@ -538,10 +573,10 @@ func TestAccountsKeptApart(t *testing.T) {
 		t.Errorf("to B: A's %v %v, signed-out title %v", leakA, leakBoth, up)
 	}
 
-	if n := store.AccountTitles(a.Tag()); n != 1 {
+	if n := store.AccountTitles(a.Tag(), Syncable); n != 1 {
 		t.Errorf("%d titles tagged A", n)
 	}
-	store.DropAccount(a.Tag())
+	store.DropAccount(a.Tag(), Syncable)
 	if _, ok := localAcc(fromA); ok {
 		t.Error("A's title still here")
 	}
@@ -600,7 +635,7 @@ func TestQuietChangesKeepTheirPlace(t *testing.T) {
 	f := setup(t)
 	runs++
 	id := fmt.Sprintf("tt49%d", runs)
-	old := now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	old := now().Add(-time.Hour + 500*time.Millisecond).UTC() // core compares whole seconds
 	f.items[id] = accItem(id, "series", old.Format("2006-01-02T15:04:05.000Z"),
 		`{"video_id":"`+id+`:1:2","timeOffset":60000,"duration":1440000}`)
 	tr := Track{ShowID: id, VideoID: id, Name: "Show", Type: "series", Videos: show().Videos}
@@ -612,7 +647,7 @@ func TestQuietChangesKeepTheirPlace(t *testing.T) {
 		step()
 		Flush(2 * time.Second)
 		it := f.last(t)
-		want := old.Add(time.Duration(i+1) * time.Millisecond).Format("2006-01-02T15:04:05.000Z")
+		want := old.Truncate(time.Second).Add(time.Duration(i+1) * time.Second).Format("2006-01-02T15:04:05.000Z")
 		if it["_mtime"] != want || state(it)["timeOffset"] != 60000.0 {
 			t.Errorf("step %d: _mtime %v, want %v; %v", i, it["_mtime"], want, state(it))
 		}
@@ -622,4 +657,261 @@ func TestQuietChangesKeepTheirPlace(t *testing.T) {
 	if mt, _ := time.Parse(time.RFC3339, f.last(t)["_mtime"].(string)); now().Sub(mt) > time.Minute {
 		t.Errorf("tick stamped %v", mt)
 	}
+}
+
+// Another device's clock running ahead mustn't make its older copy win.
+func TestStampPastAClockAhead(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("tt48%d", runs)
+	ahead := now().Add(time.Hour + 300*time.Millisecond).UTC()
+	f.items[id] = accItem(id, "movie", ahead.Format("2006-01-02T15:04:05.000Z"), `{}`)
+	Progress(Track{ShowID: id, VideoID: id, Name: "Film", Type: "movie"}, 600, 5400, true)
+	Flush(2 * time.Second)
+	want := ahead.Truncate(time.Second).Add(time.Second).Format("2006-01-02T15:04:05.000Z")
+	if got := f.last(t)["_mtime"]; got != want {
+		t.Errorf("_mtime %v, want %v", got, want)
+	}
+}
+
+// A title only an installed addon knows syncs both ways while that addon
+// claims it, and is read again once one does.
+func TestAddonTitles(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("aio:dn%d", runs)
+	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items[id] = accItem(id, "series", mt, `{"timeOffset":600000,"duration":1440000,"video_id":"`+id+`:1:3"}`)
+	t.Cleanup(func() { Claimed = nil })
+
+	Claimed = nil
+	Pull(true)
+	if _, ok := localAcc(id); ok {
+		t.Fatal("pulled with no addon to open it")
+	}
+	Claimed = func(typ, i string) (string, string) {
+		if strings.HasPrefix(i, "aio:") {
+			return "https://aio.example", "series"
+		}
+		return "", ""
+	}
+	AddonsChanged()
+	Pull(true)
+	if p, _, _ := store.GetPositionByEpisode(id, 1, 3); p != 600 {
+		t.Fatalf("addon title not pulled: at %v", p)
+	}
+	for _, l := range store.LocalTitles() {
+		if l.ID == id && l.Base != "https://aio.example" {
+			t.Errorf("base = %q", l.Base)
+		}
+	}
+	for _, fv := range store.LoadFavs().Items {
+		if fv.ID == id && fv.Base != "https://aio.example" {
+			t.Errorf("favourite's base = %q", fv.Base)
+		}
+	}
+
+	tr := Track{ShowID: id, VideoID: id + ":1:4", Name: "DN", Type: "series"}
+	Progress(tr, 30, 1440, true)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != id+":1:4" {
+		t.Errorf("addon title not pushed: %v", st)
+	}
+	n := f.putCount()
+	Progress(Track{ShowID: "yt:x", VideoID: "yt:x", Name: "Clip", Type: "movie"}, 300, 1440, true)
+	Flush(time.Second)
+	if f.putCount() != n {
+		t.Error("an id no addon claims went up")
+	}
+}
+
+// A debrid library entry comes in as a list of files, by its place in it, and
+// its files go up under the type its addon gives.
+func TestLibraryEntries(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("aiostreams::library.torbox.%d", runs)
+	files := []string{id + ":3", id + ":9", id + ":15"}
+	Claimed = func(typ, i string) (string, string) {
+		if strings.HasPrefix(i, "aiostreams::library") && (typ == "library" || typ == "other") {
+			return "https://aio.example", "library"
+		}
+		return "", ""
+	}
+	Files = func(i, base string) ([]string, error) {
+		if i == id && base == "https://aio.example" {
+			return files, nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { Claimed, Files = nil, nil })
+	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items[id] = json.RawMessage(fmt.Sprintf(`{"_id":%q,"name":"Death Note","type":"library","removed":true,"temp":true,"_mtime":%q,"state":{"timeOffset":600000,"duration":1440000,"video_id":%q}}`, id, mt, id+":15"))
+	Pull(true)
+	if p, _, _ := store.GetPositionByEpisode(id, 0, 3); p != 600 {
+		t.Fatalf("third file at %v, want 600", p)
+	}
+	for _, l := range store.LocalTitles() {
+		if l.ID == id {
+			t.Fatalf("library entry offered for upload: %+v", l)
+		}
+	}
+
+	nid := id + "x"
+	Finished(Track{ShowID: nid, VideoID: nid + ":1", Name: "Pack", Type: "other"}, 1440)
+	Flush(2 * time.Second)
+	it := f.last(t)
+	if it["_id"] != nid || it["type"] != "library" || state(it)["timesWatched"] != 0.0 {
+		t.Errorf("file pushed as %v %v, timesWatched %v", it["_id"], it["type"], state(it)["timesWatched"])
+	}
+}
+
+// Back to a version from before accounts and forward again: saving history
+// there dropped the ticks still to be read.
+func TestPullAfterOlderVersion(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	ids := episodeIDs(tr.Videos)
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	f.items["tt1"] = accItem("tt1", "series", iso(at), `{"watched":"`+encodeWatched([]bool{true, true, false, false, false, false}, ids)+`","video_id":"`+ids[2]+`"}`)
+	f.items["tt894"] = accItem("tt894", "movie", iso(at), `{"timesWatched":1,"video_id":"tt894","lastWatched":"`+iso(at)+`"}`)
+	store.ClearAllHistory() // no longer marked as synced, as such a version leaves it
+	store.AddHistory(store.HistoryEntry{ID: "tt1", Name: "Show", Type: "series", Season: 1, Episode: 3, VideoID: ids[2]}, 0)
+	setSeen("tt1", at)
+	setSeen("tt894", at) // deleted there
+
+	Pull(true)
+	if len(store.RemoteBits("tt1")) != 1 {
+		t.Error("the account's ticks are gone for good")
+	}
+	if _, _, w := store.GetPosition("tt894"); w {
+		t.Error("a title deleted there came back")
+	}
+	n := f.count("datastoreGet")
+	if Pull(true); n != 1 || f.count("datastoreGet") != n {
+		t.Errorf("%d reads, then %d; want one", n, f.count("datastoreGet"))
+	}
+}
+
+// Each library entry's file list is asked for once, not at every launch, and
+// one that didn't load is asked for again without going through them all.
+func TestLibraryFilesAskedOnce(t *testing.T) {
+	f := setup(t)
+	runs++
+	pre := fmt.Sprintf("lib%d:", runs)
+	asked, down := 0, true
+	Claimed = func(typ, id string) (string, string) {
+		if strings.HasPrefix(id, pre) {
+			return "https://lib.example", "other"
+		}
+		return "", ""
+	}
+	Files = func(id, base string) ([]string, error) {
+		if asked++; down {
+			return nil, &stremio.HTTPError{Code: 503}
+		}
+		return []string{id + ":a", id + ":b"}, nil
+	}
+	t.Cleanup(func() { Claimed, Files = nil, nil })
+	mt := iso(time.Now().Add(time.Hour))
+	for i := range 20 {
+		id := fmt.Sprint(pre, i)
+		f.items[id] = accItem(id, "other", mt, `{"timeOffset":600000,"duration":1440000,"video_id":"`+id+`:b"}`)
+	}
+	f.items[pre+"new"] = accItem(pre+"new", "other", mt, `{"video_id":"x"}`) // only in the Library
+
+	Pull(true)
+	if asked != downAfter {
+		t.Errorf("asked an addon that's down %d times, want %d", asked, downAfter)
+	}
+	asked, down = 0, false
+	Pull(true)
+	if p, _, _ := store.GetPositionByEpisode(pre+"19", 0, 2); asked != 20 || p != 600 {
+		t.Errorf("asked %d times, want 20; second file at %v", asked, p)
+	}
+
+	seenMu.Lock()
+	seen = nil // started again
+	seenMu.Unlock()
+	AddonsChanged()
+	reads := f.count("datastoreGet")
+	if Pull(true); asked != 20 || f.count("datastoreGet") != reads {
+		t.Errorf("asked again at the next launch: %d file lists, %d reads", asked-20, f.count("datastoreGet")-reads)
+	}
+	f.mu.Lock()
+	f.items[pre+"1"] = accItem(pre+"1", "other", iso(time.Now().Add(2*time.Hour)), `{"timeOffset":900000,"duration":1440000,"video_id":"`+pre+`1:b"}`)
+	f.mu.Unlock()
+	Pull(true)
+	if p, _, _ := store.GetPositionByEpisode(pre+"1", 0, 2); asked != 20 || p != 900 {
+		t.Errorf("a file known here: asked %d more times, at %v", asked-20, p)
+	}
+}
+
+// A library file opened on the account, with no play counted and nothing to
+// resume, shows in history; one never opened doesn't.
+func TestLibraryOpenedOnly(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("aiostreams::library.torbox.%d", runs)
+	Claimed = func(typ, i string) (string, string) {
+		if strings.HasPrefix(i, "aiostreams::library") {
+			return "https://aio.example", "library"
+		}
+		return "", ""
+	}
+	Files = func(i, base string) ([]string, error) { return []string{i + ":1", i + ":2"}, nil }
+	t.Cleanup(func() { Claimed, Files = nil, nil })
+	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	lw := time.Now().Add(-time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items[id] = json.RawMessage(fmt.Sprintf(`{"_id":%q,"name":"Opened","type":"library","removed":false,"temp":false,"_mtime":%q,"state":{"timeOffset":0,"duration":1377,"timesWatched":0,"lastWatched":%q,"video_id":%q}}`, id, mt, lw, id+":2"))
+	f.items[id+"n"] = json.RawMessage(fmt.Sprintf(`{"_id":%q,"name":"Never","type":"library","removed":false,"temp":false,"_mtime":%q,"state":{"timeOffset":0,"duration":0,"timesWatched":0,"lastWatched":%q,"video_id":%q}}`, id+"n", mt, lw, id+"n"))
+	Pull(true)
+	rows := map[string]int{}
+	for _, e := range store.LoadHistory().Items {
+		rows[e.ID] = e.Episode
+	}
+	if ep, ok := rows[id]; !ok || ep != 2 {
+		t.Errorf("opened entry: row %v, file %d", ok, ep)
+	}
+	if _, ok := rows[id+"n"]; ok {
+		t.Error("entry never opened has a row")
+	}
+}
+
+// Marking a season on Stremio sets lastWatched to its last air date, even one
+// to come: the show would stay on top of history until then.
+func TestLastWatchedToCome(t *testing.T) {
+	mt := now().Add(-time.Hour)
+	r, _ := toRemote(accItem("tt1", "series", iso(mt), `{"lastWatched":"`+iso(mt.AddDate(1, 0, 0))+`","timesWatched":1,"video_id":"tt1:1:2"}`))
+	if r.LastWatched != mt.Unix() {
+		t.Errorf("last watched %v, changed %v", r.LastWatched, mt.Unix())
+	}
+}
+
+// An episode finished on one device puts the next in continue watching on
+// another.
+func TestNextUpReachesOtherDevice(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("tt72%d", runs)
+	Progress(Track{ShowID: id, VideoID: id + ":1:1", Name: "Show", Type: "series", Next: id + ":1:2"}, 1430, 1440, true)
+	Flush(2 * time.Second)
+	it := f.last(t)
+	if s := state(it); s["timeOffset"] != 1.0 || s["video_id"] != id+":1:2" {
+		t.Fatalf("sent %v", s)
+	}
+	raw, _ := json.Marshal(it)
+	r, ok := toRemote(raw)
+	if !ok || !r.Next {
+		t.Fatalf("read back as %+v", r)
+	}
+	r.At = time.Now().Unix() + 60 // after other tests' deletes
+	r.LastWatched = r.At
+	store.ApplyRemote([]store.Remote{r})
+	for _, c := range store.ContinueList(50) {
+		if c.Entry.ID == id && c.Entry.Season == 1 && c.Entry.Episode == 2 && c.Position == 0 {
+			return
+		}
+	}
+	t.Error("the next episode isn't in continue watching")
 }

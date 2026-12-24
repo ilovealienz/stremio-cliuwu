@@ -413,7 +413,7 @@ func (p *continuePanel) episodeBlock(e store.HistoryEntry, budget int) []string 
 	}
 
 	title := e.EpTitle
-	if title == "" {
+	if title == "" && p.epKey == targetKey(e) {
 		title = p.epVideo.Title
 	}
 	if title != "" {

@@ -193,6 +193,8 @@ type catalogPageMsg struct {
 	err     error
 }
 
+type genreMsg struct{ genre string }
+
 type catalogScreen struct {
 	baseScreen
 	id      poster.AsyncID
@@ -255,19 +257,32 @@ func (s *catalogScreen) Init() tea.Cmd {
 	// firing off a request that can only fail.
 	if s.ref.NeedsGenre && s.genre == "" && len(s.ref.Genres) > 0 {
 		s.awaitingGenre = true
-		return push(newGenrePicker(s.ref, func(g string) tea.Cmd {
-			return s.setGenre(g)
-		}))
+		return s.pickGenre()
 	}
 	return s.loadPage(0)
 }
 
+// resume asks again for a page that was still loading.
+func (s *catalogScreen) resume() tea.Cmd {
+	if s.awaitingGenre || s.loaded && !s.loadingMore {
+		return nil
+	}
+	return s.loadPage(len(s.metas))
+}
+
 func (s *catalogScreen) setGenre(g string) tea.Cmd {
 	s.genre = g
+	s.loaded = false
 	s.metas = nil
 	s.hasMore = false
 	s.list.SetItems(nil)
 	return s.loadPage(0)
+}
+
+func (s *catalogScreen) pickGenre() tea.Cmd {
+	return push(newGenrePicker(s.ref, func(g string) tea.Cmd {
+		return func() tea.Msg { return genreMsg{g} }
+	}))
 }
 
 func (s *catalogScreen) loadPage(skip int) tea.Cmd {
@@ -351,6 +366,9 @@ func (s *catalogScreen) moreRow(i int) bool { return i >= len(s.metas) }
 
 func (s *catalogScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
+	case genreMsg:
+		return s, s.setGenre(m.genre)
+
 	case catalogPageMsg:
 		if m.id != s.id {
 			return s, nil
@@ -366,6 +384,7 @@ func (s *catalogScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			return s, toastErr(m.err.Error())
 		}
 		was := len(s.metas)
+		onMore := s.moreRow(s.list.Selected())
 
 		// Skip anything already in the list. Addons page by an offset they
 		// interpret themselves, and some round it or reorder between
@@ -386,20 +405,22 @@ func (s *catalogScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		s.rebuild()
 
 		// Land on the first of the new rows, so loading more continues where
-		// you were reading rather than dumping you back at the top.
-		if was > 0 && len(s.metas) > was {
+		// you were reading rather than dumping you back at the top. Not if
+		// you've moved off the load more row since.
+		if was > 0 && len(s.metas) > was && onMore {
 			s.list.Focus(was)
 		}
 		return s, s.syncInfo()
+
+	case tea.WindowSizeMsg:
+		return s, tea.Batch(s.syncInfo(), s.info.Update(msg))
 
 	case tea.KeyMsg:
 		if !s.list.Typing() {
 			// Checked before the list sees it — but never while the filter is
 			// open, or typing "g" would jump to the genre picker.
 			if m.String() == "g" && len(s.ref.Genres) > 0 {
-				return s, push(newGenrePicker(s.ref, func(g string) tea.Cmd {
-					return s.setGenre(g)
-				}))
+				return s, s.pickGenre()
 			}
 			if cmd, done := infoKeys(&s.info, s.w, s.h, m); done {
 				return s, cmd
@@ -456,7 +477,7 @@ func (s *catalogScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 func (s *catalogScreen) View() string {
 	if !s.loaded {
 		if s.awaitingGenre {
-			return "\n  " + stHint.Render("this catalog needs a genre — g to pick one, esc to go back")
+			return "\n" + fitLine("  "+stHint.Render("this catalog needs a genre — g to pick one, esc to go back"), s.w)
 		}
 		return s.busy.view()
 	}
@@ -546,6 +567,9 @@ func (s *searchScreen) syncInfo() tea.Cmd {
 }
 
 func (s *searchScreen) Init() tea.Cmd {
+	if ctx.loading {
+		return s.busy.start("loading addons…") // resume searches
+	}
 	id, q := s.id, s.query
 	addons := ctx.addons
 	return tea.Batch(
@@ -555,6 +579,14 @@ func (s *searchScreen) Init() tea.Cmd {
 			return searchMsg{id: id, metas: metas, err: err}
 		},
 	)
+}
+
+// resume searches again if the answer hadn't come yet.
+func (s *searchScreen) resume() tea.Cmd {
+	if s.loaded {
+		return nil
+	}
+	return s.Init()
 }
 
 func (s *searchScreen) Title() string { return "search" }
@@ -584,7 +616,7 @@ func (s *searchScreen) Footer() string {
 func (s *searchScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case searchMsg:
-		if m.id != s.id {
+		if m.id != s.id || s.loaded {
 			return s, nil
 		}
 		s.busy.stop()
@@ -613,7 +645,10 @@ func (s *searchScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, s.syncInfo()
 
 	case tea.WindowSizeMsg:
-		return s, s.syncInfo()
+		return s, tea.Batch(s.syncInfo(), s.info.Update(msg))
+
+	case addonsReadyMsg:
+		return s, s.resume()
 
 	case tea.KeyMsg:
 		if !s.list.Typing() {
@@ -742,7 +777,7 @@ func (s *searchScreen) View() string {
 	return out + joinPane(s.list.View(), paneLayout(s.w, &s.info), &s.info)
 }
 
-func searchPrompt() *promptScreen {
+func searchPrompt(kind string, first bool) *promptScreen {
 	n := len(stremio.SearchCatalogs(ctx.addons))
 	help := fmt.Sprintf("queries %d searchable catalog(s) from your addons", n)
 	if n == 0 {
@@ -752,7 +787,7 @@ func searchPrompt() *promptScreen {
 		if q == "" {
 			return nil
 		}
-		return push(newSearchScreen(q))
+		return push(newSearchScreenWith(q, kind, first))
 	}, help)
 }
 

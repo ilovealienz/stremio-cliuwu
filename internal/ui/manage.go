@@ -87,7 +87,7 @@ func (s *favsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			if i := s.list.Selected(); i >= 0 {
 				name := s.favs[i].Name
 				libraryPush(s.favs[i], false)
-				store.RemoveFav(i)
+				store.RemoveFav(s.favs[i])
 				s.rebuild()
 				return s, toast("removed " + name)
 			}
@@ -226,8 +226,11 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					return s, nil
 				}
 				sh := s.shows[i]
-				return s, s.remove("remove title",
-					fmt.Sprintf("remove %s and all %d of its entries?", sh.Name, sh.Episodes), true,
+				question := "remove " + sh.Name + "?"
+				if sh.Episodes > 0 {
+					question = fmt.Sprintf("remove %s and all %d of its entries?", sh.Name, sh.Episodes)
+				}
+				return s, s.remove("remove title", question, true,
 					func() tea.Cmd {
 						store.ClearShow(sh.ID)
 						store.InvalidateInProgress()
@@ -357,6 +360,14 @@ func newAddonsScreen() *addonsScreen {
 
 func (s *addonsScreen) Init() tea.Cmd { return s.refresh() }
 
+// resume fetches the manifests again if they hadn't all come yet.
+func (s *addonsScreen) resume() tea.Cmd {
+	if s.loaded {
+		return nil
+	}
+	return s.refresh()
+}
+
 func (s *addonsScreen) refresh() tea.Cmd {
 	s.id = poster.NewAsyncID()
 	s.loaded = false
@@ -439,8 +450,8 @@ func (s *addonsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				if err != nil {
 					return toastErr(err.Error())
 				}
-				s.rebuild()
-				return tea.Batch(toast("added "+stremio.RedactURL(u)), s.refresh())
+				s.loaded = false // resume fetches them
+				return toast("added " + stremio.RedactURL(u))
 			},
 				"paste the same manifest url you'd paste into stremio",
 				"stremio:// links and trailing-slash urls are fine too",
@@ -559,6 +570,9 @@ func (s *settingsScreen) Init() tea.Cmd {
 	return update.Check()
 }
 
+// resume picks up an update check or install that ended under a prompt.
+func (s *settingsScreen) resume() tea.Cmd { return s.Init() }
+
 func (s *settingsScreen) Title() string { return "settings" }
 
 func (s *settingsScreen) Typing() bool { return s.list.Typing() }
@@ -607,13 +621,16 @@ func orDash(s string) string {
 
 func (s *settingsScreen) save() tea.Cmd {
 	ctx.cfg.SetDefaults()
-	store.SaveConfig(*ctx.cfg)
+	err := store.SaveConfig(*ctx.cfg)
 	ctx.player.SetConfig(*ctx.cfg)
 	account.SetManual(ctx.cfg.AccountManual)
 	store.AnimeApart.Store(ctx.cfg.AnimeApart)
 	account.Kitsu.Store(ctx.cfg.AccountKitsu)
 	store.InvalidateInProgress()
 	s.rebuild()
+	if err != nil {
+		return toastErr(store.SaveError(store.CfgFile(), err))
+	}
 	return toast("saved")
 }
 
@@ -927,9 +944,9 @@ func (s *settingsScreen) rebuild() {
 		{head: "advanced"},
 		{label: "mpv path", badge: orDash(c.MpvPath), act: func() tea.Cmd {
 			return s.prompt("mpv path", "mpv", ctx.cfg.MpvPath, func(v string) tea.Cmd {
-				ctx.cfg.MpvPath = v
+				ctx.cfg.MpvPath = store.ExpandPath(v)
 				return s.save()
-			}, "leave blank to use `mpv` from PATH", "detected: "+orDash(store.DetectMpv()))
+			}, "leave blank to use `mpv` from PATH", "~ and environment variables are expanded", "detected: "+orDash(store.DetectMpv()))
 		}},
 		{label: "mpv title", sub: "default is the release name, formatted is Show - S03E01",
 			badge: orDash(c.MpvTitle), act: func() tea.Cmd {

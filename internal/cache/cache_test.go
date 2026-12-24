@@ -132,3 +132,25 @@ func TestConcurrentUse(t *testing.T) {
 		t.Fatalf("%d entries past a bound of 50", len(c.items))
 	}
 }
+
+// Time asleep counts, and so does a clock set back.
+func TestExpiryGoesByWallTime(t *testing.T) {
+	if at := now(); at != at.Round(0) {
+		t.Error("now has the clock that stops during sleep")
+	}
+	at := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	old := now
+	now = func() time.Time { return at }
+	t.Cleanup(func() { now = old })
+	c := New[int](5*time.Minute, 0)
+	for _, d := range []time.Duration{8 * time.Hour, -time.Hour} {
+		c.Set("a", 1)
+		if _, ok := c.Get("a"); !ok {
+			t.Fatal("fresh entry gone")
+		}
+		at = at.Add(d)
+		if _, ok := c.Get("a"); ok {
+			t.Errorf("still there with the clock %v on", d)
+		}
+	}
+}

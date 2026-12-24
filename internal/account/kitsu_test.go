@@ -225,3 +225,189 @@ func TestFavouriteKeptWhileATwinIsInLibrary(t *testing.T) {
 		}
 	}
 }
+
+// Watched on another device, an anime comes in under its imdb id: opened here
+// from the anime catalogue it shows its ticks before anything is played.
+func TestAnimeOpenedByItsKitsuID(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, a, b := fmt.Sprintf("tt86%d", runs), fmt.Sprintf("91%d", runs), fmt.Sprintf("92%d", runs)
+	vs := cours(tt, a, b)
+	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	bits := encodeWatched([]bool{true, false, false, false, false, false}, episodeIDs(vs))
+	f.items[tt] = accItem(tt, "series", mt, `{"video_id":"`+tt+`:1:2","timeOffset":60000,"duration":1440000,"lastWatched":"`+mt+`","watched":"`+bits+`"}`)
+	Pull(true)
+	acc := ""
+	for _, l := range store.LocalTitles() {
+		if l.ID == tt {
+			acc = l.Acc
+		}
+	}
+	store.AnimeApart.Store(true)
+	ApplyBits("kitsu:"+a, vs)
+	store.AnimeApart.Store(false)
+	if !store.Has(tt) || len(store.EpisodeStates("kitsu:"+a)) > 0 {
+		t.Error("joined with anime kept apart")
+	}
+	ApplyBits("kitsu:"+a, vs)
+	if st := store.EpisodeStates("kitsu:" + a); !st[[2]int{1, 1}].Watched || st[[2]int{1, 2}].Position != 60 {
+		t.Errorf("opened by its kitsu id: %v", st)
+	}
+	n := 0
+	for _, l := range store.LocalTitles() {
+		if l.ID == tt {
+			t.Error("still there under its imdb id too")
+		}
+		if l.ID == "kitsu:"+a {
+			if n++; l.Source != "anime" || l.Type != "series" || l.Acc != acc {
+				t.Errorf("title = %+v", l)
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d titles", n)
+	}
+}
+
+// Added to the Library before it was played, an anime is there under its
+// kitsu id; played, it goes by the imdb one. Taking it off reaches the first.
+func TestUnfavouriteAnimeAfterPlay(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, a := fmt.Sprintf("tt85%d", runs), fmt.Sprintf("93%d", runs)
+	id, vs := "kitsu:"+a, cours(tt, a, a+"0")
+	Library(Track{ShowID: id, VideoID: id, Name: "AoT", Type: "series"}, true)
+	Flush(2 * time.Second)
+	store.AddHistory(store.HistoryEntry{ID: id, Type: "series", Name: "AoT", Source: "anime", VideoID: tt + ":1:1", Season: 1, Episode: 1}, 100)
+	Progress(Track{ShowID: id, VideoID: tt + ":1:1", Name: "AoT", Type: "series", Videos: vs}, 300, 1440, true)
+	Flush(2 * time.Second)
+	Library(Track{ShowID: id, VideoID: id, Name: "AoT", Type: "series"}, false)
+	Flush(2 * time.Second)
+	for _, x := range []string{id, tt} {
+		var it map[string]any
+		json.Unmarshal(f.items[x], &it)
+		if it["removed"] != true {
+			t.Errorf("%s removed = %v", x, it["removed"])
+		}
+	}
+}
+
+// An anime played by two of its parts is two titles here: taken off the
+// Library elsewhere, the favourite goes from the one that has it.
+func TestFavouriteOffWithTwoParts(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, a, b := fmt.Sprintf("tt84%d", runs), fmt.Sprintf("94%d", runs), fmt.Sprintf("95%d", runs)
+	play := func(id string, s int) {
+		store.AddHistory(store.HistoryEntry{ID: "kitsu:" + id, Type: "series", Name: "AoT", Source: "anime",
+			VideoID: fmt.Sprintf("%s:%d:1", tt, s), Season: s, Episode: 1}, 100)
+	}
+	item := func(removed bool, after time.Duration, s int) {
+		mt := time.Now().Add(after).UTC().Format("2006-01-02T15:04:05.000Z")
+		raw := accItem(tt, "series", mt, fmt.Sprintf(`{"video_id":"%s:%d:1","timeOffset":60000,"duration":1440000,"lastWatched":"%s"}`, tt, s, mt))
+		f.items[tt] = json.RawMessage(strings.Replace(string(raw), `"removed":false`, fmt.Sprintf(`"removed":%v`, removed), 1))
+	}
+	play(a, 1)
+	item(false, time.Hour, 1)
+	Pull(true)
+	if favsFor("kitsu:"+a) != 1 {
+		t.Fatal("no favourite")
+	}
+	play(b, 2)
+	item(true, 2*time.Hour, 2) // the other part's episode now
+	Pull(true)
+	if favsFor("kitsu:"+a) != 0 || favsFor("kitsu:"+b) != 0 {
+		t.Error("still a favourite")
+	}
+}
+
+// Deleting an anime's history reaches every kitsu entry played from it.
+func TestWipeEveryKitsuPart(t *testing.T) {
+	f := setup(t)
+	Kitsu.Store(true)
+	t.Cleanup(func() { Kitsu.Store(false) })
+	runs++
+	tt, a, b := fmt.Sprintf("tt82%d", runs), fmt.Sprintf("98%d", runs), fmt.Sprintf("99%d", runs)
+	vs := cours(tt, a, b)
+	id := "kitsu:" + a
+	store.AddHistory(store.HistoryEntry{ID: id, Type: "series", Name: "AoT", Source: "anime", VideoID: tt + ":2:1", Season: 2, Episode: 1}, 100)
+	tr := Track{ShowID: id, VideoID: tt + ":2:1", Name: "AoT", Type: "series", Videos: vs}
+	Progress(tr, 300, 1440, true)
+	Mark(tr, []string{tt + ":2:2"}, true)
+	Flush(2 * time.Second)
+	Wipe(Track{ShowID: id, VideoID: id, Name: "AoT", Type: "series"})
+	Flush(2 * time.Second)
+	if it, _ := parseItem(f.items["kitsu:"+b], Track{}, time.Time{}); it.st.TimeOffset != 0 || it.st.Watched != nil {
+		t.Errorf("not wiped: %s", f.items["kitsu:"+b])
+	}
+}
+
+// With kitsu ids on, one title here goes up as every kitsu entry it has.
+func TestUploadSplitsKitsuParts(t *testing.T) {
+	f := setup(t)
+	Kitsu.Store(true)
+	t.Cleanup(func() { Kitsu.Store(false) })
+	runs++
+	tt, a, b := fmt.Sprintf("tt87%d", runs), fmt.Sprintf("87%d", runs), fmt.Sprintf("88%d", runs)
+	vs := append(cours(tt, a, b), stremio.Video{ID: tt + ":0:1", Episode: 1})
+	l := store.Local{ID: "kitsu:" + a, Name: "AoT", Type: "series", At: 3000, LastWatched: 3000,
+		Watched: [][2]int{{1, 2}, {2, 2}, {0, 1}}, WatchedAt: []int64{1000, 2000, 1500}, Season: 2, Episode: 3, Pos: 300, Dur: 1440}
+	n, err := Upload([]store.Local{l}, func(store.Local) []stremio.Video { return vs })
+	if n != 3 || err != nil {
+		t.Fatalf("sent %d, %v", n, err)
+	}
+	if w := bitsOf(t, f, "kitsu:"+a, 3); !w[1] || w[0] {
+		t.Errorf("first part = %v", w)
+	}
+	if w := bitsOf(t, f, "kitsu:"+b, 4); !w[1] || w[0] {
+		t.Errorf("second part = %v", w)
+	}
+	for id, want := range map[string][2]any{"kitsu:" + a: {0.0, stamp(time.Unix(1000, 0))}, "kitsu:" + b: {300000.0, stamp(time.Unix(3000, 0))}} {
+		var it map[string]any
+		json.Unmarshal(f.items[id], &it)
+		if state(it)["timeOffset"] != want[0] || state(it)["lastWatched"] != want[1] {
+			t.Errorf("%s resumes at %v, watched %v", id, state(it)["timeOffset"], state(it)["lastWatched"])
+		}
+	}
+	if f.items[tt] == nil {
+		t.Error("the special didn't go up")
+	}
+}
+
+// A tick read from one part carries that part's time. Sync now doesn't take
+// it for one made here since the other part changed.
+func TestSyncNowKeepsUntickOfAPart(t *testing.T) {
+	f := setup(t)
+	Kitsu.Store(true)
+	t.Cleanup(func() { Kitsu.Store(false) })
+	runs++
+	tt, a, b := fmt.Sprintf("tt83%d", runs), fmt.Sprintf("96%d", runs), fmt.Sprintf("97%d", runs)
+	vs := cours(tt, a, b)
+	base := now().Add(-3 * time.Hour)
+	ka, _ := asKitsu(vs, a)
+	kb, _ := asKitsu(vs, b)
+	f.items["kitsu:"+a] = accItem("kitsu:"+a, "series", iso(base), `{"watched":"`+encodeWatched([]bool{false, true, false}, episodeIDs(ka))+`","video_id":"kitsu:`+a+`:3"}`)
+	f.items["kitsu:"+b] = accItem("kitsu:"+b, "series", iso(base.Add(time.Hour)), `{"watched":"`+encodeWatched([]bool{true, false, false, false}, episodeIDs(kb))+`","video_id":"kitsu:`+b+`:2"}`)
+	setSeen("kitsu:"+a, base)
+	setSeen("kitsu:"+b, base.Add(time.Hour))
+	at := base.Add(time.Hour).Unix()
+	store.AddHistory(store.HistoryEntry{ID: "kitsu:" + a, Type: "series", Name: "AoT", Source: "anime", VideoID: tt + ":2:1", Season: 2, Episode: 1}, 100)
+	l := store.Local{ID: "kitsu:" + a, Name: "AoT", Type: "series", At: at, LastWatched: at, Season: 2, Episode: 1, Done: true,
+		Watched: [][2]int{{1, 1}, {1, 2}, {2, 1}}, WatchedAt: []int64{at, base.Unix(), at}}
+	was := string(f.items["kitsu:"+a])
+	if _, _, err := SyncNow([]store.Local{l}, func(store.Local) []stremio.Video { return vs }); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.items["kitsu:"+a]) != was {
+		t.Errorf("sent %s", f.items["kitsu:"+a])
+	}
+}
+
+// An addon's made-up episode number doesn't take all the memory.
+func TestHugeKitsuEpisode(t *testing.T) {
+	vs := []stremio.Video{{ID: "tt1:1:1", KitsuID: "9", KitsuEpisode: 1}, {ID: "tt1:1:2", KitsuID: "9", KitsuEpisode: 1 << 24}}
+	out, ids := asKitsu(vs, "9")
+	if len(out) != 1 || ids["tt1:1:1"] == "" || ids["tt1:1:2"] != "" {
+		t.Fatalf("%d episodes, ids %v", len(out), ids)
+	}
+}

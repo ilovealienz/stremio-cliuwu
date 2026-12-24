@@ -41,7 +41,11 @@ func autoFetch(prev player.PlayRequest, patient bool) tea.Cmd {
 				break
 			}
 			time.Sleep(d)
-			streams, failed = stremio.RetryStreams(addons, t.MediaType, t.FetchID())
+			retry := stremio.RetryStreams
+			if !hasPlayable(streams) {
+				retry = stremio.RetryAllStreams
+			}
+			streams, failed = retry(addons, t.MediaType, t.FetchID())
 		}
 		st, why := pickWhy(streams, prev, cfg)
 		return autoPickMsg{prev: prev, target: t, pick: st, why: why}

@@ -2,6 +2,7 @@ package stremio
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -149,7 +150,7 @@ func TestCatalogURL(t *testing.T) {
 	}{
 		{0, "", "https://a.test/catalog/movie/top%20list.json"},
 		{100, "", "https://a.test/catalog/movie/top%20list/skip=100.json"},
-		{0, "Sci-Fi & Fantasy", "https://a.test/catalog/movie/top%20list/genre=Sci-Fi+%26+Fantasy.json"},
+		{0, "Sci-Fi & Fantasy", "https://a.test/catalog/movie/top%20list/genre=Sci-Fi%20%26%20Fantasy.json"},
 		{50, "Drama", "https://a.test/catalog/movie/top%20list/genre=Drama&skip=50.json"},
 	} {
 		if got := catalogURL(ref, c.skip, c.genre); got != c.want {
@@ -191,10 +192,10 @@ func TestSearchMergesAndCaches(t *testing.T) {
 	a := manifestAddon("a.test", `{"name":"A","catalogs":[{"type":"movie","id":"m","extra":[{"name":"search"}]}]}`)
 	b := manifestAddon("b.test", `{"name":"B","catalogs":[{"type":"movie","id":"m","extra":[{"name":"search"}]},{"type":"series","id":"s","extra":[{"name":"search"}]}]}`)
 	w := useWorld(t, map[string]any{
-		"a.test/catalog/movie/m/search=the+thing.json": map[string]any{"metas": []any{
+		"a.test/catalog/movie/m/search=the%20thing.json": map[string]any{"metas": []any{
 			map[string]any{"id": "tt1", "name": "The Thing (A)"},
 		}},
-		"b.test/catalog/movie/m/search=the+thing.json": map[string]any{"metas": []any{
+		"b.test/catalog/movie/m/search=the%20thing.json": map[string]any{"metas": []any{
 			map[string]any{"id": "tt1", "name": "The Thing (B)"}, // same title: A wins
 			map[string]any{"id": "tt2", "name": "The Thing 2"},
 		}},
@@ -205,7 +206,7 @@ func TestSearchMergesAndCaches(t *testing.T) {
 		t.Fatalf("merged = %+v", got)
 	}
 	Search([]Addon{a, b}, "THE THING")
-	if n := w.count("a.test/catalog/movie/m/search=the+thing.json"); n != 1 {
+	if n := w.count("a.test/catalog/movie/m/search=the%20thing.json"); n != 1 {
 		t.Errorf("cached search asked again (%d)", n)
 	}
 	if got, _ := Search([]Addon{a, b}, "   "); got != nil {
@@ -393,5 +394,128 @@ func TestFlexString(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"runtime":null,"imdbRating":[1,2]}`), &d); err != nil || d.Runtime != "" || d.ImdbRating != "" {
 		t.Fatalf("%+v %v", d, err)
+	}
+}
+
+// Few addons send hasMore, so without it a catalog that takes skip has more
+// until a page adds nothing.
+func TestCatalogWithoutHasMore(t *testing.T) {
+	one := []any{map[string]any{"id": "tt1", "name": "One"}}
+	useWorld(t, map[string]any{
+		"a.test/catalog/movie/top.json":  map[string]any{"metas": one},
+		"a.test/catalog/movie/last.json": map[string]any{"metas": one, "hasMore": false},
+	})
+	for _, c := range []struct {
+		id         string
+		skip, want bool
+	}{{"top", true, true}, {"last", true, false}} {
+		ref := CatalogRef{Base: "https://a.test", Type: "movie", ID: c.id, Skip: c.skip}
+		if _, more, err := FetchCatalog(ref, 0, ""); err != nil || more != c.want {
+			t.Errorf("%s skip=%v: more=%v err=%v", c.id, c.skip, more, err)
+		}
+	}
+	ClearCaches()
+	if _, more, _ := FetchCatalog(CatalogRef{Base: "https://a.test", Type: "movie", ID: "top"}, 0, ""); more {
+		t.Error("more pages from a catalog without skip")
+	}
+}
+
+// An addon claims an id only by naming its prefix, for the resource or, for a
+// bare resource name, in the manifest itself.
+func TestClaims(t *testing.T) {
+	bare := manifestAddon("a", `{"types":["series"],"idPrefixes":["aio:"],"resources":["meta"]}`)
+	obj := manifestAddon("b", `{"types":["movie"],"resources":[{"name":"meta","types":["movie"],"idPrefixes":["x:"]}]}`)
+	any := manifestAddon("c", `{"types":["movie","series"],"resources":["meta"]}`)
+	for _, c := range []struct {
+		a       Addon
+		typ, id string
+		want    bool
+	}{
+		{bare, "series", "aio:1", true},
+		{bare, "movie", "aio:1", false},
+		{bare, "series", "tt1", false},
+		{obj, "movie", "x:9", true},
+		{obj, "series", "x:9", false},
+		{any, "movie", "aio:1", false},
+	} {
+		if got := c.a.Claims("meta", c.typ, c.id); got != c.want {
+			t.Errorf("%s claims %s %s = %v", c.a.TransportURL, c.typ, c.id, got)
+		}
+	}
+	if b, _ := Claimant([]Addon{any, bare}, "series", "aio:1"); b != "https://a" {
+		t.Errorf("Claimant = %q", b)
+	}
+	// A library file list is kept as "other" whatever the addon calls it.
+	if b, kind := Claimant([]Addon{any, obj, bare}, "other", "aio:1"); b != "https://a" || kind != "series" {
+		t.Errorf("Claimant other = %q %q", b, kind)
+	}
+}
+
+// An addon can call a type anything.
+func TestOddTypesAreEscaped(t *testing.T) {
+	w := useWorld(t, map[string]any{})
+	FetchCatalog(CatalogRef{Base: "https://a.test", Type: "100% #1?", ID: "top"}, 0, "")
+	if u := "https://a.test/catalog/100%25%20%231%3F/top.json"; catalogURL(CatalogRef{Base: "https://a.test", Type: "100% #1?", ID: "top"}, 0, "") != u || len(w.hits) != 1 {
+		t.Errorf("asked %v", w.hits)
+	}
+}
+
+// Links as copied from imdb's site and phone app open the title too.
+func TestImdbLinks(t *testing.T) {
+	for _, q := range []string{
+		"tt0111161", "imdb.com/title/tt0111161", "https://imdb.com/title/tt0111161/",
+		"https://www.imdb.com/title/tt0111161/?ref_=nv_sr_srsg_0", "https://m.imdb.com/title/tt0111161/", "https://www.imdb.com/es/title/tt0111161/",
+		"https://www.imdb.com/title/tt0111161/episodes/?season=2",
+	} {
+		if m := imdbIDRe.FindStringSubmatch(q); m == nil || m[1]+m[2] != "tt0111161" {
+			t.Errorf("%q: %v", q, m)
+		}
+	}
+	for _, q := range []string{"tt0111161x", "tt12", "the tt0111161"} {
+		if imdbIDRe.MatchString(q) {
+			t.Errorf("%q matched", q)
+		}
+	}
+}
+
+// Details without an id of their own still show the second time.
+func TestDetailWithoutID(t *testing.T) {
+	useWorld(t, map[string]any{"a.test/meta/movie/tt5.json": map[string]any{"meta": map[string]any{"name": "Film", "imdbRating": "7", "runtime": "90 min"}}})
+	addons := []Addon{manifestAddon("a.test", `{"id":"a","name":"A","types":["movie"],"resources":["meta"]}`)}
+	for i := range 2 {
+		if d, ok := GetMetaDetail(addons, "movie", "tt5", ""); !ok || d.Name != "Film" {
+			t.Fatalf("look %d: %v %q", i+1, ok, d.Name)
+		}
+	}
+}
+
+// When the whole show can't be fetched just now, its one part isn't kept as
+// the answer.
+func TestPartOfAnimeNotCached(t *testing.T) {
+	part := []any{map[string]any{"id": "tt9:2:1", "season": 1, "episode": 1}}
+	whole := []any{
+		map[string]any{"id": "tt9:1:1", "season": 1, "episode": 1, "kitsu_id": "8"},
+		map[string]any{"id": "tt9:2:1", "season": 2, "episode": 1, "kitsu_id": "9"},
+	}
+	w := useWorld(t, map[string]any{"k.test/meta/series/kitsu:9.json": map[string]any{"meta": map[string]any{"id": "kitsu:9", "imdb_id": "tt9", "name": "Part", "videos": part}}})
+	addons := []Addon{manifestAddon("k.test", `{"id":"k","name":"K","types":["series"],"resources":["meta"]}`)}
+	down := true
+	HTTPClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if down && strings.Contains(r.URL.Path, "tt9") {
+			return nil, errors.New("connection reset")
+		}
+		return w.RoundTrip(r)
+	})
+	m := Meta{ID: "kitsu:9", Type: "series"}
+	if n := len(GetSeriesMeta(addons, m).Videos); n != 1 {
+		t.Fatalf("%d episodes with the show down", n)
+	}
+	down = false
+	ForgetDownAddons()
+	w.mu.Lock()
+	w.routes["k.test/meta/series/tt9.json"] = map[string]any{"meta": map[string]any{"id": "tt9", "name": "Whole", "videos": whole}}
+	w.mu.Unlock()
+	if n := len(GetSeriesMeta(addons, m).Videos); n != 2 {
+		t.Errorf("%d episodes once it's back", n)
 	}
 }

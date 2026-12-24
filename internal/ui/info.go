@@ -566,6 +566,11 @@ func (p *infoPane) imdbID() string {
 	if id := p.detail.ID; strings.HasPrefix(id, "tt") {
 		return id
 	}
+	if p.ep != nil {
+		if id, _, ok := strings.Cut(p.ep.ID, ":"); ok && strings.HasPrefix(id, "tt") {
+			return id
+		}
+	}
 	return ""
 }
 

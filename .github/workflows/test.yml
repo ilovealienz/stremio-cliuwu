@@ -27,6 +27,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: "1.26"
+          check-latest: true # the copy on the runner can be missing security fixes
 
       # The tests that drive a real mpv and aria2c skip without them.
       - name: Install mpv and aria2

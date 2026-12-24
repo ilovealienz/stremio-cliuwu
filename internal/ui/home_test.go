@@ -51,3 +51,55 @@ func TestPanelFetchWhileAddonsArrive(t *testing.T) {
 	ctx.addons = append([]stremio.Addon(nil), ctx.addons...)
 	<-done
 }
+
+// Addons loading adds rows above where the cursor started; it goes back to
+// the first, unless you've moved it.
+func TestMenuCursorAfterAddonsLoad(t *testing.T) {
+	smokeApp(t, 80, 24)
+	store.ClearAllHistory()
+	loaded := ctx.addons
+	for _, moved := range []bool{false, true} {
+		ctx.addons, ctx.loading = nil, true
+		s := newMenuScreen()
+		s.SetSize(80, 20)
+		if moved {
+			s.Update(key("j"))
+		}
+		at := s.list.cursor
+		ctx.addons, ctx.loading = loaded, false
+		s.rebuild()
+		s.Update(addonsReadyMsg{Addons: loaded})
+		if first := s.entries[s.list.Selected()].key == "m"; first == moved {
+			t.Errorf("moved %v: on %q (row %d, was %d)", moved, s.entries[s.list.Selected()].key, s.list.cursor, at)
+		}
+	}
+
+}
+
+// W before the episodes are in marks nothing and says nothing.
+func TestMarkSeasonWhileLoading(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}})
+	s := newEpisodeScreen(stremio.Meta{ID: "tt9", Type: "series"}, stremio.SeriesMeta{}, 1)
+	if _, cmd := s.Update(key("W")); cmd != nil {
+		t.Fatal("marked a season that hadn't loaded")
+	}
+}
+
+// The summary for what's up next is asked for again if its answer came while
+// another screen was open.
+func TestPanelSummarySurvivesAnotherScreen(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{AutoInfo: true}, player: player.New(store.Config{}), downloader: download.New()})
+	store.AddHistory(store.HistoryEntry{Name: "Film", ID: "tt-panel", Type: "movie", VideoID: "tt-panel"}, 100)
+	s := newMenuScreen()
+	s.SetSize(140, 40)
+	if s.Init() == nil {
+		t.Fatal("nothing asked for at the start")
+	}
+	if s.syncInfo() == nil {
+		t.Fatal("not asked again on coming back")
+	}
+	s.Update(targetInfoMsg{Key: s.fetched})
+	if s.syncInfo() != nil {
+		t.Fatal("asked again with the answer in")
+	}
+}

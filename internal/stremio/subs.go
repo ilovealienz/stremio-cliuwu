@@ -1,6 +1,7 @@
 package stremio
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -33,6 +34,16 @@ type Subtitle struct {
 
 	Addon string // injected
 	Rank  int    // injected: the addon's position in your list
+}
+
+// UnmarshalJSON drops a link that isn't to a server.
+func (s *Subtitle) UnmarshalJSON(b []byte) error {
+	type plain Subtitle
+	err := json.Unmarshal(b, (*plain)(s))
+	if !remote(s.URL) {
+		s.URL = ""
+	}
+	return lenient(err)
 }
 
 var CacheSubs = cache.New[[]Subtitle](10*time.Minute, 60)
@@ -94,7 +105,7 @@ func (q SubsQuery) path(withHints bool) string {
 	if t == "" {
 		t = "movie"
 	}
-	base := fmt.Sprintf("/subtitles/%s/%s", t, url.PathEscape(q.VideoID))
+	base := fmt.Sprintf("/subtitles/%s/%s", url.PathEscape(t), url.PathEscape(q.VideoID))
 	if !withHints {
 		return base + ".json"
 	}
@@ -107,7 +118,7 @@ func (q SubsQuery) path(withHints bool) string {
 		extra = append(extra, "videoSize="+strconv.FormatInt(q.Size, 10))
 	}
 	if q.Filename != "" {
-		extra = append(extra, "filename="+url.QueryEscape(q.Filename))
+		extra = append(extra, "filename="+escapeExtra(q.Filename))
 	}
 	if len(extra) == 0 {
 		return base + ".json"

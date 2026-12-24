@@ -2,7 +2,9 @@ package stremio
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -138,6 +140,7 @@ type Manifest struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Types       []string       `json:"types"`
+	IDPrefixes  []string       `json:"idPrefixes"`
 	Resources   []any          `json:"resources"`
 	Catalogs    []AddonCatalog `json:"catalogs"`
 
@@ -208,6 +211,87 @@ func (a Addon) HasStreams() bool { return len(a.parseResources("stream")) > 0 }
 // mediaType (e.g. "movie", "series") and videoID (checked against idPrefixes).
 func (a Addon) SupportsStream(mediaType, videoID string) bool {
 	return a.SupportsResource("stream", mediaType, videoID)
+}
+
+// Claims reports whether the addon names id's prefix for resource name and
+// type typ, as stremio-core reads a manifest: a resource given as a bare
+// name takes the manifest's own types and idPrefixes. One that names no
+// prefix answers anything, so it claims nothing.
+func (a Addon) Claims(name, typ, id string) bool {
+	for _, r := range a.Manifest.Resources {
+		types, prefixes := a.Manifest.Types, a.Manifest.IDPrefixes
+		switch v := r.(type) {
+		case string:
+			if v != name {
+				continue
+			}
+		case map[string]any:
+			if v["name"] != name {
+				continue
+			}
+			if _, ok := v["types"]; ok {
+				types = strs(v["types"])
+			}
+			if _, ok := v["idPrefixes"]; ok {
+				prefixes = strs(v["idPrefixes"])
+			}
+		default:
+			continue
+		}
+		if slices.Contains(types, typ) && slices.ContainsFunc(prefixes, func(p string) bool { return p != "" && strings.HasPrefix(id, p) }) {
+			return true
+		}
+	}
+	return false
+}
+
+func strs(v any) []string {
+	var out []string
+	l, _ := v.([]any)
+	for _, x := range l {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Claimant is the base of the first addon that Claims meta for typ and id,
+// or "". For a library file list, typ "other", any type the addon gives
+// will do, and kind is the one it gave.
+func Claimant(addons []Addon, typ, id string) (base, kind string) {
+	types := []string{typ}
+	if typ == "other" || typ == "" {
+		types = nil
+	}
+	for _, a := range addons {
+		if a.Err != nil {
+			continue
+		}
+		ts := types
+		if ts == nil {
+			ts = a.metaTypes()
+		}
+		for _, t := range ts {
+			if a.Claims("meta", t, id) {
+				if base := addonBase(a); base != "" {
+					return base, t
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+// metaTypes are every type the addon names for meta.
+func (a Addon) metaTypes() []string {
+	out := slices.Clone(a.Manifest.Types)
+	for _, r := range a.Manifest.Resources {
+		if v, ok := r.(map[string]any); ok && v["name"] == "meta" {
+			out = append(out, strs(v["types"])...)
+		}
+	}
+	return out
 }
 
 // SupportsResource is the general form: does this addon serve `name` for the
@@ -457,10 +541,44 @@ type Stream struct {
 		// Streams from the same source and quality share a group, so the
 		// next episode can be matched to this one.
 		BingeGroup string `json:"bingeGroup"`
+
+		ProxyHeaders Headers `json:"proxyHeaders"`
 	} `json:"behaviorHints"`
 
 	Addon string // injected
 	Rank  int    // injected: the addon's position in your list
+}
+
+// UnmarshalJSON drops a link that isn't to a server.
+func (s *Stream) UnmarshalJSON(b []byte) error {
+	type plain Stream
+	err := json.Unmarshal(b, (*plain)(s))
+	if !remote(s.URL) {
+		s.URL = ""
+	}
+	return lenient(err)
+}
+
+// lenient lets a field of the wrong type go, as the rest of the list
+// decodes: Go 1.26 stops a whole list at an error from a decoder of its own.
+func lenient(err error) error {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		return nil
+	}
+	return err
+}
+
+// remote reports whether link is to a server. mpv would open anything: files
+// here, a Windows share, which is sent your login, and its own edl:// and
+// av:// links, which can name either.
+func remote(link string) bool {
+	scheme, _, _ := strings.Cut(link, "://")
+	switch strings.ToLower(scheme) {
+	case "http", "https", "ftp", "ftps", "rtmp", "rtmps", "rtsp", "rtsps", "mms", "srt", "udp", "rtp":
+		return len(scheme) < len(link)
+	}
+	return false
 }
 
 // ── Episode queue ─────────────────────────────────────────────────────────────

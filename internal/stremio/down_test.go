@@ -87,7 +87,7 @@ func TestEndlessReplyIsCut(t *testing.T) {
 	t.Cleanup(func() { HTTPClient.Transport = saved })
 	var resp struct{ Streams []Stream }
 	err := GetJSON("https://endless.test/stream/movie/tt1.json", &resp)
-	if err == nil || !strings.Contains(err.Error(), "MB") {
+	if err == nil || !errors.Is(err, errTooBig) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -110,5 +110,60 @@ func TestCleanErrSaysWhatHappened(t *testing.T) {
 	}
 	if !isTimeout(wrap(context.DeadlineExceeded)) {
 		t.Fatal("a cleaned timeout no longer reads as one")
+	}
+}
+
+// An addon that redirects doesn't tell the next host its own url, which can
+// hold a key. A Referer the stream asked for stays.
+func TestRedirectKeepsTheUrlPrivate(t *testing.T) {
+	var got []string
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Values("Referer")
+		io.WriteString(w, `{"id":"x"}`)
+	}))
+	defer next.Close()
+	addon := httptest.NewServer(http.RedirectHandler(next.URL, http.StatusFound))
+	defer addon.Close()
+
+	if a := FetchAddon(addon.URL + "/SECRET/manifest.json"); a.Err != nil || len(got) != 0 {
+		t.Errorf("err %v, Referer %q", a.Err, got)
+	}
+	req, _ := http.NewRequest("GET", addon.URL+"/SECRET", nil)
+	req.Header.Set("Referer", "https://site.example/")
+	res, err := HTTPClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if len(got) != 1 || got[0] != "https://site.example/" {
+		t.Errorf("asked-for Referer became %q", got)
+	}
+
+	loop := httptest.NewServer(http.RedirectHandler("/", http.StatusFound))
+	defer loop.Close()
+	if err := GetJSON(loop.URL, new(any)); err == nil {
+		t.Error("a redirect loop ended without an error")
+	}
+}
+
+func TestErrorsAreFitToShow(t *testing.T) {
+	err := GetJSON("https://x.test/SECRET/100%/manifest.json", new(any))
+	if err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("bad url: %v", err)
+	}
+	err = CleanErr(&url.Error{Op: "Get", URL: "http://a%c2%9b2J.test/", Err: syscall.ECONNREFUSED})
+	if s := err.Error(); s != CleanText(s) {
+		t.Errorf("control characters from a host: %q", s)
+	}
+}
+
+func TestReplyOfTinyValuesIsRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"streams":[`+strings.Repeat("0,", 7<<20)+`0]}`)
+	}))
+	defer srv.Close()
+	var resp struct{ Streams []Stream }
+	if err := GetJSON(srv.URL, &resp); !errors.Is(err, errTooBig) {
+		t.Errorf("err %v, %d streams", err, len(resp.Streams))
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"stremio-cliuwu/internal/store"
+	"stremio-cliuwu/internal/stremio"
 )
 
 // Downloads run one at a time. Debrid providers cap concurrent connections
@@ -35,6 +38,7 @@ const downloadUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 var downloadClient = &http.Client{
+	CheckRedirect: stremio.Redirect,
 	Transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -50,6 +54,8 @@ var downloadClient = &http.Client{
 // to its final name, which looked like a finished download and destroyed the
 // sidecar the resume depends on.
 var errStopped = errors.New("stopped")
+
+var errMismatch = errors.New("the partial file no longer matches the server — enter to start over")
 
 var errStalled = errors.New("the connection stalled — enter to resume")
 
@@ -80,7 +86,25 @@ func (s State) String() string {
 	return "queued"
 }
 
+// Source is what the addon said about a link.
+type Source struct {
+	Headers map[string]string `json:"headers,omitempty"` // the host wants these
+	Size    int64             `json:"size,omitempty"`    // bytes, 0 if it didn't say
+}
+
+var errClip = errors.New("the addon sent an error clip, not the video — enter to try again")
+
+// clipMax is above any addon's error clip. Without it, a short episode would
+// be refused when the size given is the whole pack's.
+var clipMax int64 = 20 << 20
+
+// isClip reports whether a file of n bytes is an addon's error clip in place
+// of the video.
+func (s Source) isClip(n int64) bool { return n > 0 && n < clipMax && n < s.Size/10 }
+
 type Download struct {
+	Source
+
 	ID    int
 	Label string
 	URL   string
@@ -119,6 +143,7 @@ type DoneMsg struct {
 // together — debrid URLs expire and get reissued pointing at different
 // releases, so matching on show and episode alone isn't enough.
 type partInfo struct {
+	Source
 	URL   string `json:"url"`
 	Total int64  `json:"total"`
 	Label string `json:"label,omitempty"`
@@ -132,6 +157,16 @@ type partInfo struct {
 
 // Some hosts answer an expired link with a 200 and an error page.
 var errWebPage = errors.New("the server sent a web page, not a video — the link may have expired, press R on the stream list to refetch")
+
+// linkErr drops the link from a request error, since it can carry a debrid
+// key.
+func linkErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
 
 func isPage(res *http.Response) bool {
 	return strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/html")
@@ -154,7 +189,7 @@ func partDone(final string, pi partInfo) int64 {
 
 func readPartInfo(final string) (partInfo, bool) {
 	var pi partInfo
-	b, err := os.ReadFile(infoPath(final))
+	b, err := store.ReadHeld(infoPath(final))
 	if err != nil {
 		return pi, false
 	}
@@ -162,6 +197,16 @@ func readPartInfo(final string) (partInfo, bool) {
 		return pi, false
 	}
 	return pi, true
+}
+
+// errHeld is a partial whose sidecar another program has open: starting over
+// would throw away what's there.
+var errHeld = errors.New("its partial file is in use, try again")
+
+// partHeld reports whether final's sidecar is there but can't be read.
+func partHeld(final string) bool {
+	_, err := store.ReadHeld(infoPath(final))
+	return err != nil && !errors.Is(err, os.ErrNotExist)
 }
 
 // Written atomically for the same reason as the index: a truncated sidecar
@@ -186,6 +231,9 @@ func extFromURL(raw string) string {
 	return ".mkv"
 }
 
+// sizeSuffix is the size DMM puts after a file's name, which hid the extension.
+var sizeSuffix = regexp.MustCompile(`(?i)(\.(?:mkv|mp4|avi|m4v|mov|ts|webm|wmv|flv)) - [\d.]+ [KMGT]?B$`)
+
 // LibraryPath is where a file from a debrid library entry lands.
 //
 // These have no meta behind them — no season, no episode, often no clean
@@ -193,6 +241,7 @@ func extFromURL(raw string) string {
 // A season pack keeps its layout rather than being flattened into one folder
 // of similarly-named files.
 func LibraryPath(root, pack, rel string) string {
+	rel = sizeSuffix.ReplaceAllString(rel, "$1")
 	if !store.CfgNow().DownloadFolders {
 		return filepath.Join(root, fitFile(store.SafeName(BaseName(rel))))
 	}
@@ -213,6 +262,9 @@ func LibraryPath(root, pack, rel string) string {
 		} else {
 			parts = append(parts, store.FitName(store.SafeName(seg), store.MaxNameBytes))
 		}
+	}
+	if len(parts) == 1 {
+		parts = append(parts, "untitled") // never the download folder itself
 	}
 	return filepath.Join(parts...)
 }
@@ -293,6 +345,10 @@ type downloadRecord struct {
 	Path  string `json:"path"`
 	Label string `json:"label"`
 	At    int64  `json:"at,omitempty"`
+
+	// Only while unfinished: one still waiting its turn has no sidecar yet.
+	URL string `json:"url,omitempty"`
+	Source
 }
 
 type downloadIndex struct {
@@ -302,7 +358,7 @@ type downloadIndex struct {
 
 // Load restores the queue from the index, checking each entry against disk.
 func (d *Downloader) Load() {
-	b, err := os.ReadFile(store.DownloadsFile())
+	b, err := store.ReadFile(store.DownloadsFile())
 	if err != nil {
 		return
 	}
@@ -322,19 +378,23 @@ func (d *Downloader) Load() {
 		// last run was killed mid-download.
 		if size := fileSize(r.Path); size > 0 {
 			dl.State, dl.Total, dl.Done = Done, size, size
-		} else {
-			part := fileSize(partPath(r.Path))
-			if part == 0 {
-				continue // nothing on disk any more
+		} else if fileSize(partPath(r.Path)) == 0 {
+			if r.URL == "" {
+				continue // finished, and the file is gone
 			}
-
+			dl.State, dl.URL, dl.Source = Cancelled, r.URL, r.Source
+		} else {
 			// The sidecar is the authority for resuming: without its URL
 			// there's nothing safe to continue from.
 			pi, ok := readPartInfo(r.Path)
+			if !ok && r.URL != "" && partHeld(r.Path) {
+				// Kept, to carry on once it can be read.
+				pi, ok = partInfo{URL: r.URL, Source: r.Source}, true
+			}
 			if !ok || pi.URL == "" {
 				continue
 			}
-			dl.State, dl.Resume = Cancelled, true
+			dl.State, dl.Resume, dl.Source = Cancelled, true, pi.Source
 			dl.URL, dl.Total, dl.Done = pi.URL, pi.Total, partDone(r.Path, pi)
 			if dl.Label == "" {
 				dl.Label = pi.Label
@@ -361,9 +421,11 @@ func (d *Downloader) save() {
 	now := time.Now().Unix()
 	idx := downloadIndex{Version: 1, Items: make([]downloadRecord, 0, len(d.items))}
 	for _, it := range d.items {
-		idx.Items = append(idx.Items, downloadRecord{
-			Path: it.Path, Label: it.Label, At: now,
-		})
+		r := downloadRecord{Path: it.Path, Label: it.Label, At: now}
+		if it.State != Done {
+			r.URL, r.Source = it.URL, it.Source
+		}
+		idx.Items = append(idx.Items, r)
 	}
 	d.mu.Unlock()
 
@@ -413,7 +475,7 @@ func (d *Downloader) emit(msg tea.Msg) {
 
 // Add queues a download. Returns false if that file is already queued, running
 // or fully downloaded.
-func (d *Downloader) Add(label, url, path string) (string, bool) {
+func (d *Downloader) Add(label, url, path string, src Source) (string, bool) {
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
 		return "already downloaded", false
 	}
@@ -440,7 +502,7 @@ func (d *Downloader) Add(label, url, path string) (string, bool) {
 		// Safe to write these without racing fetch, which reads URL and Label
 		// unlocked: the branch above returns early for a queued or active
 		// entry, so nothing here is touching one a worker holds.
-		it.URL = url
+		it.URL, it.Source = url, src
 		if label != "" {
 			it.Label = label
 		}
@@ -462,7 +524,7 @@ func (d *Downloader) Add(label, url, path string) (string, bool) {
 	}
 
 	d.seq++
-	dl := &Download{ID: d.seq, Label: label, URL: url, Path: path, State: Queued}
+	dl := &Download{ID: d.seq, Label: label, URL: url, Path: path, State: Queued, Source: src}
 	d.items = append(d.items, dl)
 
 	start := !d.running
@@ -530,7 +592,7 @@ func (d *Downloader) Scan(root string) int {
 		d.items = append(d.items, &Download{
 			ID: d.seq, Label: label, URL: pi.URL, Path: final,
 			Total: pi.Total, Done: partDone(final, pi),
-			State: Cancelled, Resume: true,
+			State: Cancelled, Resume: true, Source: pi.Source,
 		})
 		d.mu.Unlock()
 		found++
@@ -741,6 +803,11 @@ func (d *Downloader) worker() {
 		}
 
 		err := d.fetch(dl)
+		if err != nil { // can quote what the server said
+			if s := stremio.CleanText(err.Error()); s != err.Error() {
+				err = errors.New(s)
+			}
+		}
 
 		d.mu.Lock()
 		cancelled := d.cancel[dl.ID] || errors.Is(err, errStopped)
@@ -748,6 +815,9 @@ func (d *Downloader) worker() {
 		delete(d.cancel, dl.ID)
 		delete(d.abort, dl.ID)
 		delete(d.purge, dl.ID)
+		if err == nil && !removed {
+			cancelled = false // stopped too late, it's all there
+		}
 		switch {
 		case cancelled:
 			dl.State = Cancelled
@@ -791,13 +861,17 @@ func (d *Downloader) fetch(dl *Download) error {
 	}
 
 	// Resume only when the sidecar agrees the partial came from this URL.
-	if pi, ok := readPartInfo(dl.Path); ok && pi.URL == dl.URL {
+	partial, ok := readPartInfo(dl.Path)
+	if !ok && partHeld(dl.Path) {
+		return errHeld
+	}
+	if ok && partial.URL == dl.URL {
 		if fi, err := os.Stat(part); err == nil {
 			offset = fi.Size()
 		}
 		// Stopped between the last byte and the rename.
-		if pi.Total > 0 && offset == pi.Total {
-			return d.finishPart(dl, part, offset)
+		if partial.Total > 0 && offset == partial.Total {
+			return d.finishPart(dl, offset)
 		}
 	} else {
 		os.Remove(part)
@@ -819,21 +893,20 @@ func (d *Downloader) fetch(dl *Download) error {
 
 	req, err := http.NewRequestWithContext(rctx, "GET", dl.URL, nil)
 	if err != nil {
-		return err
+		return linkErr(err)
 	}
 	req.Header.Set("User-Agent", downloadUA)
 	req.Header.Set("Accept", "*/*")
+	for k, v := range dl.Headers {
+		req.Header.Set(k, v)
+	}
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
 
 	res, err := downloadClient.Do(req)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			return ue.Err // the URL can carry a debrid key
-		}
-		return err
+		return linkErr(err)
 	}
 	defer res.Body.Close()
 
@@ -841,16 +914,28 @@ func (d *Downloader) fetch(dl *Download) error {
 	case http.StatusOK:
 		offset = 0 // server ignored the range, start over
 	case http.StatusPartialContent:
-		// resuming
+		// The same link can lead to another file by now.
+		var from, to, size int64
+		n, _ := fmt.Sscanf(res.Header.Get("Content-Range"), "bytes %d-%d/%d", &from, &to, &size)
+		if dl.isClip(size) {
+			return errClip // the partial is still good
+		}
+		if n > 0 && from != offset || n == 3 && partial.Total > 0 && size != partial.Total {
+			deleteFiles(dl.Path)
+			return errMismatch
+		}
 	case http.StatusRequestedRangeNotSatisfiable:
 		// Asked to resume at or past the end.
 		var size int64
 		if _, err := fmt.Sscanf(res.Header.Get("Content-Range"), "bytes */%d", &size); err == nil && size == offset {
-			return d.finishPart(dl, part, offset)
+			return d.finishPart(dl, offset)
+		}
+		if dl.isClip(size) {
+			return errClip
 		}
 		os.Remove(part)
 		os.Remove(infoPath(dl.Path))
-		return errors.New("the partial file no longer matches the server — enter to start over")
+		return errMismatch
 	case http.StatusForbidden, http.StatusUnauthorized:
 		// Debrid links are time-limited; a stale one looks exactly like this.
 		return fmt.Errorf("%s — the link may have expired, press R on the stream list to refetch", res.Status)
@@ -873,6 +958,10 @@ func (d *Downloader) fetch(dl *Download) error {
 		total = 0
 	}
 
+	if dl.isClip(total) {
+		return errClip
+	}
+
 	d.mu.Lock()
 	dl.Done, dl.Total, dl.Resume = offset, total, offset > 0
 	d.mu.Unlock()
@@ -889,7 +978,7 @@ func (d *Downloader) fetch(dl *Download) error {
 		}
 	}
 
-	writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label})
+	writePartInfo(dl.Path, partInfo{URL: dl.URL, Total: total, Label: dl.Label, Source: dl.Source})
 
 	flag := os.O_CREATE | os.O_WRONLY
 	if offset > 0 {
@@ -923,18 +1012,41 @@ func (d *Downloader) fetch(dl *Download) error {
 			FmtBytes(got), FmtBytes(want))
 	}
 
+	if dl.isClip(got) {
+		deleteFiles(dl.Path)
+		return errClip
+	}
+
 	// Rename only once the bytes are all there, so a half file never looks
 	// like a finished one.
-	if err := os.Rename(part, dl.Path); err != nil {
+	if err := d.rename(dl); err != nil {
 		return err
 	}
 	os.Remove(infoPath(dl.Path))
 	return nil
 }
 
+// rename gives a finished download its real name. Windows refuses while
+// another program, such as a virus scan, has the file open, so it waits for a
+// few seconds there.
+func (d *Downloader) rename(dl *Download) error {
+	err := os.Rename(partPath(dl.Path), dl.Path)
+	for i := 0; i < 50 && err != nil && runtime.GOOS == "windows"; i++ {
+		d.mu.Lock()
+		stop := d.cancel[dl.ID]
+		d.mu.Unlock()
+		if stop {
+			return errStopped
+		}
+		time.Sleep(100 * time.Millisecond)
+		err = os.Rename(partPath(dl.Path), dl.Path)
+	}
+	return err
+}
+
 // finishPart renames a partial that already holds the whole file.
-func (d *Downloader) finishPart(dl *Download, part string, size int64) error {
-	if err := os.Rename(part, dl.Path); err != nil {
+func (d *Downloader) finishPart(dl *Download, size int64) error {
+	if err := d.rename(dl); err != nil {
 		return err
 	}
 	os.Remove(infoPath(dl.Path))

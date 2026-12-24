@@ -22,8 +22,9 @@ func curOwner() string {
 	return ""
 }
 
-// AccountTitles counts the titles and favourites tagged with an account.
-func AccountTitles(tag string) int {
+// AccountTitles counts the titles and favourites tagged with an account
+// that it can hold: synced reports the ids it can.
+func AccountTitles(tag string, synced func(string) bool) int {
 	if tag == "" {
 		return 0
 	}
@@ -31,22 +32,28 @@ func AccountTitles(tag string) int {
 	hist.mu.Lock()
 	hist.load()
 	for id, sh := range hist.data.Shows {
-		if sh.Acc == tag {
+		if sh.Acc == tag && synced(id) {
 			ids[id] = true
 		}
 	}
 	hist.mu.Unlock()
 	for _, f := range LoadFavs().Items {
-		if f.Acc == tag {
+		if ours(f, tag, synced) {
 			ids[f.ID] = true
 		}
 	}
 	return len(ids)
 }
 
-// DropAccount removes the titles and favourites tagged with an account.
-// Titles watched while signed out, even in part, stay.
-func DropAccount(tag string) {
+// ours reports a favourite the account has: only whole titles go up.
+func ours(f Favourite, tag string, synced func(string) bool) bool {
+	return f.Acc == tag && f.Season == 0 && synced(f.ID)
+}
+
+// DropAccount removes the titles and favourites tagged with an account that
+// it can hold. Titles watched while signed out, even in part, stay, and so
+// does what never went up, such as a local file.
+func DropAccount(tag string, synced func(string) bool) {
 	if tag == "" {
 		return
 	}
@@ -54,7 +61,7 @@ func DropAccount(tag string) {
 	hist.load()
 	gone := map[string]bool{}
 	for id, sh := range hist.data.Shows {
-		if sh.Acc == tag {
+		if sh.Acc == tag && synced(id) {
 			gone[id] = true
 			delete(hist.data.Shows, id)
 		}
@@ -74,7 +81,7 @@ func DropAccount(tag string) {
 	defer favMu.Unlock()
 	fl := LoadFavs()
 	n := len(fl.Items)
-	fl.Items = slices.DeleteFunc(fl.Items, func(f Favourite) bool { return f.Acc == tag })
+	fl.Items = slices.DeleteFunc(fl.Items, func(f Favourite) bool { return ours(f, tag, synced) })
 	if len(fl.Items) != n {
 		saveFavs(fl)
 	}

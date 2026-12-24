@@ -18,6 +18,7 @@ import (
 	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/poster"
 	"stremio-cliuwu/internal/store"
+	"stremio-cliuwu/internal/stremio"
 )
 
 // Options is what the command line asked for.
@@ -36,7 +37,7 @@ func startupCmd(o Options) tea.Cmd {
 	case o.Query != "":
 		return push(newSearchScreenWith(o.Query, o.Kind, o.First))
 	case o.Search:
-		return push(searchPrompt())
+		return push(searchPrompt(o.Kind, o.First))
 	case o.Kind != "":
 		return browseKind(o.Kind, label[o.Kind])
 	}
@@ -131,14 +132,36 @@ func Run(opts Options) {
 	downloader.Load()
 
 	store.WarmHistory()
+	if !firstRun { // which a damaged addons.json also looks like
+		go store.ForgetRemoved(refs)
+	}
 	account.Load()
 	account.SetManual(cfg.AccountManual)
 	store.AnimeApart.Store(cfg.AnimeApart)
 	account.Kitsu.Store(cfg.AccountKitsu)
 	account.Episodes = animeEpisodes
+	account.Claimed = func(typ, id string) (string, string) {
+		if a := metaAddons.Load(); a != nil {
+			return stremio.Claimant(*a, typ, id)
+		}
+		return "", ""
+	}
+	account.Files = func(id, base string) ([]string, error) {
+		var a []stremio.Addon
+		if p := metaAddons.Load(); p != nil {
+			a = *p
+		}
+		vs, err := FetchFiles(a, stremio.Meta{ID: id, Type: "other", Base: base})
+		ids := make([]string, len(vs))
+		for i, v := range vs {
+			ids[i] = v.ID
+		}
+		return ids, err
+	}
 	account.Notify = func(text string) { go prog.Send(toastMsg{text: text, isErr: true}) }
 	go func() {
-		<-loaded // kitsu episodes are read with the anime addon
+		<-loaded                // kitsu episodes are read with the anime addon
+		account.AddonsChanged() // one that was down last time may be up
 		if n, _ := account.Pull(true); n > 0 {
 			prog.Send(pulledMsg{})
 		}
@@ -151,6 +174,10 @@ func Run(opts Options) {
 	for _, name := range moved {
 		corrupt(name)
 	}
+	store.OnSaveFailed(func(text string) {
+		// Shown after what the key did, such as "favourited", not under it.
+		time.AfterFunc(200*time.Millisecond, func() { prog.Send(toastMsg{text: text, isErr: true}) })
+	})
 	// A corrupt addons.json also looks like a first run; that toast wins.
 	if firstRun && len(moved) == 0 {
 		go prog.Send(toastMsg{text: "welcome — add your stream addons under 'addons'"})
@@ -162,6 +189,7 @@ func Run(opts Options) {
 	// cleanup must be idempotent: it runs on the normal exit path, and again
 	// from the signal handler if we're killed before Run() returns.
 	var once sync.Once
+	var unsaved error
 	cleanup := func() {
 		once.Do(func() {
 			poster.KittyCleanup() // free terminal-side poster images, if any
@@ -170,7 +198,7 @@ func Run(opts Options) {
 			} else {
 				pl.Shutdown()
 			}
-			store.FlushHistory() // debounced writes mean the last few seconds are still in memory
+			unsaved = store.FlushHistory() // debounced writes mean the last few seconds are still in memory
 			account.Flush(2 * time.Second)
 		})
 	}
@@ -196,5 +224,8 @@ func Run(opts Options) {
 	}
 
 	cleanup()
+	if unsaved != nil {
+		fmt.Fprintln(os.Stderr, "error:", store.SaveError("history.json", unsaved))
+	}
 	fmt.Printf("\n  %s  %s\n\n", accent(store.AppName), grey("bye ♡"))
 }

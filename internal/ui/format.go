@@ -330,6 +330,9 @@ func kindTag(source, typ string) string {
 	if typ == "series" {
 		return sourceTag("show")
 	}
+	if source == "" {
+		source = typ
+	}
 	return sourceTag(source)
 }
 
@@ -344,7 +347,10 @@ func sourceTag(source string) string {
 	case "other":
 		return grey("[library]")
 	}
-	return grey("[?]")
+	if source == "" {
+		return grey("[?]")
+	}
+	return grey("[" + ellipsize(source, 12) + "]") // an addon's own type, as AIOStreams' "library"
 }
 
 // progressGlyph renders a compact "12:34 / 45:00 (27%)" style readout.

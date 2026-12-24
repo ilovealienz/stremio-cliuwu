@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +60,31 @@ func TestWriteAtomicCleansUp(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(left) > 0 {
 		t.Fatalf("left %v", left)
+	}
+}
+
+// A save that fails, as on a full disk, is told once until it works again.
+func TestSaveFailureIsTold(t *testing.T) {
+	var told []string
+	OnSaveFailed(func(text string) { told = append(told, text) })
+	t.Cleanup(func() { OnSaveFailed(nil) })
+	target := filepath.Join(t.TempDir(), "list.json")
+	fail := func() {
+		os.MkdirAll(filepath.Join(target, "x"), 0o755) // a folder in the way
+		WriteAtomic(target, []byte("{}"), 0o600)
+	}
+	fail()
+	fail()
+	if len(told) != 1 || !strings.HasPrefix(told[0], "couldn't save list.json: ") || strings.Contains(told[0], ".tmp-") {
+		t.Fatalf("told %q", told)
+	}
+	os.RemoveAll(target)
+	if err := WriteAtomic(target, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(target)
+	fail()
+	if len(told) != 2 {
+		t.Errorf("told %q, want it again after a save that worked", told)
 	}
 }

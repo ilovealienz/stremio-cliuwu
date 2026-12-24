@@ -36,9 +36,9 @@ func LoadConfig() Config {
 	return c
 }
 
-func SaveConfig(c Config) {
+func SaveConfig(c Config) error {
 	cfgSnap.Store(&c)
-	writeJSON(CfgFile(), c)
+	return writeJSON(CfgFile(), c)
 }
 
 // DetectMpv looks for an mpv binary in the usual places.

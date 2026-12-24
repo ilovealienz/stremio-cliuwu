@@ -1,8 +1,8 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
-	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -51,6 +51,18 @@ type epState struct {
 	P float64 `json:"p,omitempty"` // position, seconds
 	D float64 `json:"d,omitempty"` // duration, seconds
 	T int64   `json:"t,omitempty"` // last touched, unix seconds
+	K int64   `json:"k,omitempty"` // when it was watched, if touched since
+}
+
+// tickedAt is when it was watched.
+func (e *epState) tickedAt() int64 { return cmp.Or(e.K, e.T) }
+
+// touch notes it as opened or played at now, which may be again.
+func (e *epState) touch(now int64) {
+	if e.W {
+		e.K = e.tickedAt()
+	}
+	e.T = now
 }
 
 // showState holds a title's details once, with its episodes beneath.
@@ -129,6 +141,11 @@ type historyFile struct {
 	// was all cleared, so a pull doesn't bring back what is older.
 	Gone    map[string]int64 `json:"gone,omitempty"`
 	Cleared int64            `json:"cleared,omitempty"`
+
+	// The account was pulled into this file. A version from before accounts
+	// drops this on saving, along with ticks not read yet. Renamed once, as
+	// titles pulled before next-up rows were saved without one.
+	Synced bool `json:"synced2,omitempty"`
 }
 
 // ── In-memory store ───────────────────────────────────────────────────────────
@@ -173,7 +190,7 @@ func (h *historyStore) load() {
 	h.data = historyFile{Version: historyVer, Shows: map[string]*showState{}}
 	h.byVideo = map[string]epRef{}
 
-	b, err := os.ReadFile(histFile())
+	b, err := ReadFile(histFile())
 	if err != nil {
 		return
 	}
@@ -279,14 +296,14 @@ func (h *historyStore) touch() {
 }
 
 // Flush writes the store out if anything changed.
-func (h *historyStore) Flush() {
+func (h *historyStore) Flush() error {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	h.mu.Lock()
 	h.pending = false
 	if !h.dirty || !h.loaded {
 		h.mu.Unlock()
-		return
+		return nil
 	}
 	h.dirty = false
 	h.data.Version = historyVer
@@ -301,6 +318,7 @@ func (h *historyStore) Flush() {
 		h.dirty = true // still unsaved, so the next flush tries again
 		h.mu.Unlock()
 	}
+	return err
 }
 
 // WarmHistory parses the file off the critical path. Without it the first
@@ -315,7 +333,7 @@ func WarmHistory() {
 }
 
 // FlushHistory is called on the way out so the last few seconds aren't lost.
-func FlushHistory() { hist.Flush() }
+func FlushHistory() error { return hist.Flush() }
 
 // ── In-progress cache ─────────────────────────────────────────────────────────
 
@@ -349,7 +367,7 @@ func EpisodeStates(showID string) map[[2]int]EpState {
 	}
 	for k, e := range sh.Eps {
 		season, episode := parseEpKey(k)
-		if season < 0 || episode <= 0 { // season 0 is specials; 0:0 is a film
+		if season < 0 || season == 0 && episode <= 0 { // season 0 is specials; 0:0 is a film
 			continue
 		}
 		out[[2]int{season, episode}] = EpState{Position: e.P, Duration: e.D, Watched: e.W}
@@ -405,7 +423,7 @@ func AddHistory(e HistoryEntry, maxEntries int) {
 	if sh.Eps[key] == nil {
 		sh.Eps[key] = &epState{}
 	}
-	sh.Eps[key].T = now
+	sh.Eps[key].touch(now)
 
 	if e.VideoID != "" {
 		hist.byVideo[e.VideoID] = epRef{showID: e.ID, key: key}
@@ -459,9 +477,10 @@ func UpdatePosition(videoID string, pos, duration float64) {
 		return
 	}
 
-	e.P, e.D, e.T = pos, duration, time.Now().Unix()
+	e.touch(time.Now().Unix())
+	e.P, e.D = pos, duration
 	if IsWatchedAt(pos, duration) {
-		e.W = true
+		e.W, e.K = true, 0
 	}
 	hist.touch()
 }
@@ -489,7 +508,7 @@ func SetWatchedByEpisode(e HistoryEntry, watched bool) {
 	}
 
 	now := time.Now().Unix()
-	st.W = watched
+	st.W, st.K = watched, 0
 	st.T = now
 	if watched {
 		st.P = st.D
@@ -516,7 +535,8 @@ func ToggleWatchedByEpisode(e HistoryEntry) bool {
 	return !watched
 }
 
-// SetSeasonWatched applies a state to a whole season in one pass.
+// SetSeasonWatched applies a state to a whole season in one pass. Episodes
+// that haven't aired aren't marked watched.
 //
 // This is what the old format handled worst: 300 episodes meant 300 full
 // records and 300 lines of history. Now it's 300 × 19 bytes of state and no
@@ -532,6 +552,10 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 	sh := hist.show(show.ID, show)
 	now := time.Now().Unix()
 
+	total := len(eps)
+	if watched {
+		eps = stremio.Aired(eps)
+	}
 	for _, v := range eps {
 		key := epKey(season, v.Episode)
 		st := sh.Eps[key]
@@ -543,7 +567,7 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 			sh.Eps[key] = st
 		}
 
-		st.W = watched
+		st.W, st.K = watched, 0
 		st.T = now
 		if watched {
 			st.P = st.D
@@ -571,7 +595,7 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 			Name: show.Name, ID: show.ID, Type: show.Type,
 			Source: show.Source, Year: show.Year,
 			Season: season, Episode: last.Episode, VideoID: last.ID,
-			EpTitle: last.Title, EpisodeTotal: len(eps),
+			EpTitle: last.Title, EpisodeTotal: total,
 		}, now)
 	}
 	hist.touch()
@@ -625,6 +649,7 @@ type ShowSummary struct {
 	Base     string
 	Episodes int   // watched or part-watched
 	SeenAt   int64 // most recent activity
+	Ticked   bool  // ticks from the account, read once the show is opened
 }
 
 // HistoryShows groups history by title, most recently watched first.
@@ -645,12 +670,13 @@ func HistoryShows() []ShowSummary {
 				n++
 			}
 		}
-		if n == 0 {
+		ticked := n == 0 && sh.RemoteBits != ""
+		if n == 0 && !ticked && (sh.Type != "other" || !hist.showInRecent(id)) {
 			continue
 		}
 		out = append(out, ShowSummary{
 			ID: id, Name: sh.Name, Type: sh.Type, Source: sh.Source,
-			Year: sh.Year, Base: sh.Base, Episodes: n, SeenAt: sh.SeenAt,
+			Year: sh.Year, Base: sh.Base, Episodes: n, SeenAt: sh.SeenAt, Ticked: ticked,
 		})
 	}
 
@@ -723,13 +749,14 @@ func ClearHistoryEntry(e HistoryEntry) {
 	if sh, ok := hist.data.Shows[r.ShowID]; ok {
 		delete(sh.Eps, epKey(r.Season, r.Episode))
 
-		// The show record goes only when nothing needs it: no episode state
-		// and no other history row pointing at it.
+		// The show record goes only when nothing needs it: no episode state,
+		// no ticks from the account still to read, and no other history row
+		// pointing at it.
 		//
 		// recentEntries drops any row whose show is missing, without
 		// complaint — so removing the show one row too early would take
 		// unrelated rows down with it and look like they were never there.
-		if len(sh.Eps) == 0 && !hist.showInRecent(r.ShowID) {
+		if len(sh.Eps) == 0 && sh.RemoteBits == "" && !hist.showInRecent(r.ShowID) {
 			delete(hist.data.Shows, r.ShowID)
 		}
 	}

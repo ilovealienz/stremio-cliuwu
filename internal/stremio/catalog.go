@@ -1,6 +1,7 @@
 package stremio
 
 import (
+	"cmp"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -131,7 +132,7 @@ func SearchCatalogs(addons []Addon) []CatalogRef {
 
 type catalogResponse struct {
 	Metas   []Meta `json:"metas"`
-	HasMore bool   `json:"hasMore"`
+	HasMore *bool  `json:"hasMore"` // most addons leave it out
 }
 
 // sourceOf maps a catalog type onto the tag used for badges and history.
@@ -147,21 +148,27 @@ func sourceOf(catalogType string) string {
 	return catalogType
 }
 
+// escapeExtra escapes an extra's value. A space is %20 as Stremio sends it:
+// not every addon reads + as one.
+func escapeExtra(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
 // catalogURL builds the request, folding optional extras into the path segment
 // the protocol expects: /catalog/{type}/{id}/genre=Action&skip=100.json
 func catalogURL(ref CatalogRef, skip int, genre string) string {
 	var extras []string
 	if genre != "" {
-		extras = append(extras, "genre="+url.QueryEscape(genre))
+		extras = append(extras, "genre="+escapeExtra(genre))
 	}
 	if skip > 0 && ref.Skip {
 		extras = append(extras, fmt.Sprintf("skip=%d", skip))
 	}
 	if len(extras) == 0 {
-		return Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s.json", ref.Type, url.PathEscape(ref.ID)))
+		return Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s.json", url.PathEscape(ref.Type), url.PathEscape(ref.ID)))
 	}
 	return Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s/%s.json",
-		ref.Type, url.PathEscape(ref.ID), strings.Join(extras, "&")))
+		url.PathEscape(ref.Type), url.PathEscape(ref.ID), strings.Join(extras, "&")))
 }
 
 // FetchCatalog pulls one page. skip is ignored by catalogs that don't declare
@@ -194,7 +201,11 @@ func FetchCatalog(ref CatalogRef, skip int, genre string) ([]Meta, bool, error) 
 	resp.Metas = metas
 
 	cacheCatalog.Set(key, resp.Metas)
-	return resp.Metas, resp.HasMore, nil
+	more := len(resp.Metas) > 0 && ref.Skip
+	if resp.HasMore != nil {
+		more = *resp.HasMore
+	}
+	return resp.Metas, more, nil
 }
 
 // Search fans out across every search-capable catalog and merges the results.
@@ -204,7 +215,7 @@ func FetchCatalog(ref CatalogRef, skip int, genre string) ([]Meta, bool, error) 
 // Seven digits minimum with no upper bound: imdb pads with leading zeros, so
 // tt0910970 and tt0000000000910970 are the same title, and ids past eight
 // digits are now common. Anchoring rules out a clash with a real search term.
-var imdbIDRe = regexp.MustCompile(`^(?:https?://(?:www\.)?imdb\.com/title/)?(tt\d{7,})/?$`)
+var imdbIDRe = regexp.MustCompile(`^(?:(?:https?://)?(?:www\.|m\.)?imdb\.com/(?:[a-z-]{2,5}/)?title/(tt\d{7,})(?:[/?#].*)?|(tt\d{7,})/?)$`)
 
 // SearchByID fetches a title directly by its imdb id.
 //
@@ -233,7 +244,7 @@ func SearchByID(addons []Addon, id string) []Meta {
 // of them failed, so "nothing found" means nothing was found.
 func Search(addons []Addon, query string) ([]Meta, error) {
 	if m := imdbIDRe.FindStringSubmatch(strings.TrimSpace(query)); m != nil {
-		return SearchByID(addons, m[1]), nil
+		return SearchByID(addons, m[1]+m[2]), nil
 	}
 
 	q := strings.TrimSpace(query)
@@ -259,7 +270,7 @@ func Search(addons []Addon, query string) ([]Meta, error) {
 		go func(i int, ref CatalogRef) {
 			defer wg.Done()
 			u := Resource(ref.Base, fmt.Sprintf("/catalog/%s/%s/search=%s.json",
-				ref.Type, url.PathEscape(ref.ID), url.QueryEscape(q)))
+				url.PathEscape(ref.Type), url.PathEscape(ref.ID), escapeExtra(q)))
 
 			var resp catalogResponse
 			if errs[i] = GetJSON(u, &resp); errs[i] != nil {
@@ -318,6 +329,12 @@ func metaBases(addons []Addon, mediaType, id, hint string) []string {
 		out = append(out, base)
 	}
 	return out
+}
+
+// MetaBases is every addon that may have details for id, those that say so
+// first.
+func MetaBases(addons []Addon, mediaType, id string) []string {
+	return append(metaBases(addons, mediaType, id, ""), metaBasesUndeclared(addons, mediaType, id)...)
 }
 
 // metaBasesUndeclared returns addons that serve meta for this type but whose
@@ -425,13 +442,14 @@ func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (
 			var resp struct {
 				Meta MetaDetail `json:"meta"`
 			}
-			u := Resource(base, fmt.Sprintf("/meta/%s/%s.json", mediaType, url.PathEscape(id)))
+			u := Resource(base, fmt.Sprintf("/meta/%s/%s.json", url.PathEscape(mediaType), url.PathEscape(id)))
 			if GetJSON(u, &resp) != nil || resp.Meta.Name == "" {
 				continue
 			}
 
 			if best.Name == "" {
 				best = resp.Meta
+				best.ID = cmp.Or(best.ID, id) // a kept one with none means nobody has it
 				continue
 			}
 			if best.ImdbRating == "" {
@@ -488,7 +506,11 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 				Meta SeriesMeta `json:"meta"`
 			}
 			fu := Resource(base, fmt.Sprintf("/meta/series/%s.json", url.PathEscape(id)))
-			if GetJSON(fu, &full) == nil && len(full.Meta.Videos) > len(resp.Meta.Videos) {
+			err := GetJSON(fu, &full)
+			if unreachable(err) {
+				return resp.Meta // not kept: the whole show may answer next time
+			}
+			if err == nil && len(full.Meta.Videos) > len(resp.Meta.Videos) {
 				for i, v := range full.Meta.Videos {
 					full.Meta.Videos[i] = v.fill()
 				}

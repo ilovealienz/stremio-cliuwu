@@ -94,6 +94,10 @@ func (s *streamScreen) reload() tea.Cmd {
 
 func (s *streamScreen) load() tea.Cmd {
 	s.tries, s.retrying = 0, false
+	if ctx.loading {
+		s.id, s.loaded = poster.NewAsyncID(), false
+		return s.busy.start("loading addons…") // resume asks them
+	}
 	return tea.Batch(s.busy.start("fetching streams…"), s.fetch(stremio.GetStreams))
 }
 
@@ -114,9 +118,12 @@ func (s *streamScreen) resume() tea.Cmd {
 	if s.loaded {
 		return nil
 	}
+	if ctx.loading {
+		return s.load()
+	}
 	get := stremio.GetStreams
 	if s.retrying {
-		get = stremio.RetryStreams
+		get = stremio.RetryAllStreams
 	}
 	return tea.Batch(s.busy.sp.Tick, s.fetch(get))
 }
@@ -329,6 +336,36 @@ func (s *streamScreen) request(st stremio.Stream, resume float64) player.PlayReq
 // playRequest is what playing st for t sends to the player. enter, n and
 // autoplay all build their requests here.
 func playRequest(t store.StreamTarget, st stremio.Stream, resume float64) player.PlayRequest {
+	entry := historyEntry(t)
+	return player.PlayRequest{
+		VideoID:   t.VideoID,
+		FetchID:   t.FetchID(),
+		MediaType: t.MediaType,
+		Label:     t.Label,
+		URL:       st.URL,
+		Headers:   st.BehaviorHints.ProxyHeaders,
+		Resume:    resume,
+		Entry:     entry,
+		Queue:     t.Queue,
+		Addons:    ctx.StreamAddons(),
+
+		VideoHash: st.BehaviorHints.VideoHash,
+		VideoSize: st.BehaviorHints.VideoSize,
+		Filename:  st.BehaviorHints.Filename,
+		Subs:      st.Subtitles,
+
+		BingeGroup: st.BehaviorHints.BingeGroup,
+		Release:    stremio.ReleaseName(st),
+		Langs:      stremio.FlagLangs(st.Name + "\n" + st.Title + "\n" + st.Description),
+		Addon:      st.Addon,
+		Size:       stremio.StreamBytes(st),
+
+		Retry: stremio.StreamCached(st) >= 0, // an uncached link fails the same way twice
+	}
+}
+
+// historyEntry is what history records for t, with the episode after it.
+func historyEntry(t store.StreamTarget) store.HistoryEntry {
 	entry := store.HistoryEntry{
 		Name:    t.Meta.Name,
 		ID:      t.Meta.ID,
@@ -353,30 +390,7 @@ func playRequest(t store.StreamTarget, st stremio.Stream, resume float64) player
 		}
 	}
 
-	return player.PlayRequest{
-		VideoID:   t.VideoID,
-		FetchID:   t.FetchID(),
-		MediaType: t.MediaType,
-		Label:     t.Label,
-		URL:       st.URL,
-		Resume:    resume,
-		Entry:     entry,
-		Queue:     t.Queue,
-		Addons:    ctx.StreamAddons(),
-
-		VideoHash: st.BehaviorHints.VideoHash,
-		VideoSize: st.BehaviorHints.VideoSize,
-		Filename:  st.BehaviorHints.Filename,
-		Subs:      st.Subtitles,
-
-		BingeGroup: st.BehaviorHints.BingeGroup,
-		Release:    stremio.ReleaseName(st),
-		Langs:      stremio.FlagLangs(st.Name + "\n" + st.Title + "\n" + st.Description),
-		Addon:      st.Addon,
-		Size:       stremio.StreamBytes(st),
-
-		Retry: stremio.StreamCached(st) >= 0, // an uncached link fails the same way twice
-	}
+	return entry
 }
 
 // launch starts playback at an explicit position.
@@ -410,6 +424,13 @@ func (s *streamScreen) queue(st stremio.Stream) tea.Cmd {
 // list was open is picked up. Nothing in history keeps what the list had.
 func (s *streamScreen) savedResume() float64 {
 	pos, dur, _ := store.GetPosition(s.target.VideoID)
+	if dur <= 0 { // too far back in history to be known by its id
+		season, ep := 0, 0
+		if q := s.target.Queue; q != nil && q.Index >= 0 && q.Index < len(q.Episodes) {
+			season, ep = q.Season, q.Episodes[q.Index].Episode
+		}
+		pos, dur, _ = store.GetPositionByEpisode(s.target.Meta.ID, season, ep)
+	}
 	if dur <= 0 {
 		return s.target.Resume
 	}
@@ -419,26 +440,33 @@ func (s *streamScreen) savedResume() float64 {
 	return 0
 }
 
-// play asks before seeking. Silently jumping into the middle of something is
-// the wrong default — often enough you want to start it over.
 func (s *streamScreen) play(st stremio.Stream) tea.Cmd {
 	s.target.Resume = s.savedResume()
-	resume := s.target.Resume
+	return resumeOrStart(s.target.Label, s.target.Resume, func(at float64) tea.Cmd { return s.launch(st, at) })
+}
+
+// resumeOrStart asks before seeking. Silently jumping into the middle of
+// something is the wrong default — often enough you want to start it over.
+func resumeOrStart(label string, resume float64, launch func(at float64) tea.Cmd) tea.Cmd {
 	if !ctx.cfg.AutoResume || resume <= 5 {
-		return tea.Sequence(toast("loading "+s.target.Label+"…"), s.launch(st, 0))
+		return tea.Sequence(toast("loading "+label+"…"), launch(0))
 	}
 
 	return push(newChoice(
 		"resume",
-		"resume "+s.target.Label+" from "+download.FmtSecs(resume)+"?",
+		"resume "+label+" from "+download.FmtSecs(resume)+"?",
 		"resume", "start over",
 		func() tea.Cmd {
-			return tea.Sequence(toast("resuming at "+download.FmtSecs(resume)), s.launch(st, resume))
+			return tea.Sequence(toast("resuming at "+download.FmtSecs(resume)), launch(resume))
 		},
 		func() tea.Cmd {
-			return tea.Sequence(toast("starting over"), s.launch(st, 0))
+			return tea.Sequence(toast("starting over"), launch(0))
 		},
 	))
+}
+
+func source(st stremio.Stream) download.Source {
+	return download.Source{Headers: st.BehaviorHints.ProxyHeaders, Size: stremio.StreamBytes(st)}
 }
 
 // download queues the selected stream to disk.
@@ -451,7 +479,7 @@ func (s *streamScreen) download(st stremio.Stream) tea.Cmd {
 	}
 
 	path := download.Path(ctx.cfg.DownloadDir, s.target, st.URL)
-	msg, ok := ctx.downloader.Add(s.target.Label, st.URL, path)
+	msg, ok := ctx.downloader.Add(s.target.Label, st.URL, path, source(st))
 	if !ok {
 		return toastErr(msg)
 	}
@@ -461,17 +489,7 @@ func (s *streamScreen) download(st stremio.Stream) tea.Cmd {
 // toggleWatched flips the watched flag for whatever this screen is showing.
 func (s *streamScreen) toggleWatched() tea.Cmd {
 	t := s.target
-
-	e := store.HistoryEntry{
-		Name: t.Meta.Name, ID: t.Meta.ID, Type: t.Meta.Type,
-		Source: t.Meta.Source, Year: t.Meta.Year, VideoID: t.VideoID,
-	}
-	if t.Queue != nil {
-		v := t.Queue.Episodes[t.Queue.Index]
-		e.Season, e.Episode, e.EpTitle = t.Queue.Season, v.Episode, v.Title
-	}
-
-	on := store.ToggleWatchedByEpisode(e)
+	on := store.ToggleWatchedByEpisode(historyEntry(t))
 	var ids []string
 	if t.Queue != nil {
 		ids = []string{t.VideoID}
@@ -516,6 +534,9 @@ func queueTarget(nq *stremio.EpQueue, ok bool) (store.StreamTarget, bool) {
 
 func (s *streamScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
+	case addonsReadyMsg:
+		return s, s.resume()
+
 	case streamsMsg:
 		if m.id != s.id {
 			return s, nil
@@ -561,7 +582,7 @@ func (s *streamScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		if m.id != s.id {
 			return s, nil
 		}
-		return s, s.fetch(stremio.RetryStreams)
+		return s, s.fetch(stremio.RetryAllStreams)
 
 	case player.StateMsg:
 		s.target.Resume = s.savedResume()

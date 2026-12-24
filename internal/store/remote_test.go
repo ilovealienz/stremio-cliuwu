@@ -1,6 +1,10 @@
 package store
 
 import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -159,10 +163,10 @@ func TestSyncFavs(t *testing.T) {
 	ToggleFav(Favourite{ID: "tt1", Name: "Show"})
 	ToggleFav(Favourite{ID: "tt1", Name: "Show", Season: 2})
 	ToggleFav(Favourite{ID: "tt3", Name: "Other", Season: 1})
-	if n := SyncFavs([]Favourite{{ID: "tt1"}, {ID: "tt2", Season: 3}, {ID: "tt3"}}, nil); n != 2 {
+	if n, _ := SyncFavs([]Favourite{{ID: "tt1"}, {ID: "tt2", Season: 3}, {ID: "tt3"}}, nil); n != 2 {
 		t.Fatalf("added %d, want 2", n)
 	}
-	if n := SyncFavs(nil, []string{"tt1", "tt2", "tt3"}); n != 3 {
+	if n, _ := SyncFavs(nil, []string{"tt1", "tt2", "tt3"}); n != 3 {
 		t.Fatalf("dropped %d, want 3", n)
 	}
 	fl := LoadFavs().Items
@@ -179,6 +183,7 @@ func TestLocalTitles(t *testing.T) {
 	AddHistory(HistoryEntry{Name: "Show", ID: "tt2", Type: "series", Season: 1, Episode: 2, VideoID: "tt2:1:2"}, 300)
 	UpdatePosition("tt2:1:2", 100, 1400)
 	AddHistory(HistoryEntry{Name: "Clip", ID: "x1", Type: "other", VideoID: "x1"}, 300)
+	SetWatchedByEpisode(HistoryEntry{ID: "tt4", Name: "Seen", Type: "movie", VideoID: "tt4"}, true)
 	ToggleFav(Favourite{ID: "tt3", Name: "Liked", Type: "series"})
 	ToggleFav(Favourite{ID: "tt2", Name: "Show", Type: "series"})
 
@@ -186,14 +191,19 @@ func TestLocalTitles(t *testing.T) {
 	for _, l := range LocalTitles() {
 		got[l.ID] = l
 	}
-	if len(got) != 3 {
+	if len(got) != 4 {
 		t.Fatalf("titles = %+v", got)
 	}
-	if f := got["tt1"]; f.Pos != 600 || f.Dur != 6000 || f.MovieWatched || f.Fav {
+	if f := got["tt1"]; f.Pos != 600 || f.Dur != 6000 || f.MovieWatched || f.Done || f.Fav {
 		t.Errorf("film = %+v", f)
 	}
 	if s := got["tt2"]; !s.Fav || len(s.Watched) != 1 || s.Watched[0] != [2]int{1, 1} || s.Season != 1 || s.Episode != 2 || s.Pos != 100 {
 		t.Errorf("show = %+v", s)
+	} else if len(s.WatchedAt) != 1 || s.WatchedAt[0] == 0 {
+		t.Errorf("watched at %v", s.WatchedAt)
+	}
+	if f := got["tt4"]; !f.MovieWatched || !f.Done {
+		t.Errorf("finished film = %+v", f)
 	}
 	if l := got["tt3"]; !l.Fav || l.Name != "Liked" {
 		t.Errorf("favourite only = %+v", l)
@@ -365,5 +375,378 @@ func TestPullNeverUnticks(t *testing.T) {
 	ApplyRemote([]Remote{{ID: "tt1", Type: "movie", At: now + 20, VideoID: "tt1", Pos: 100, Dur: 6000, Played: true}})
 	if p, _, w := GetPosition("tt1"); !w || p != 100 {
 		t.Errorf("film = %v %v, want still watched, at 100", p, w)
+	}
+}
+
+// A play elsewhere moves the row, and keeps what was known of it.
+func TestPulledRowKeepsItsDetails(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{ID: "tt1", Name: "S", Type: "series", Season: 1, Episode: 2, VideoID: "tt1:1:2", EpTitle: "Pilot",
+		EpisodeTotal: 9, NextVideoID: "tt1:1:3", NextSeason: 1, NextEpisode: 3}, 0)
+	later := time.Now().Add(time.Hour).Unix()
+	ApplyRemote([]Remote{{ID: "tt1", Name: "S", Type: "series", At: later, LastWatched: later, VideoID: "tt1:1:2",
+		Season: 1, Episode: 2, Known: true, Pos: 300, Dur: 1440, Played: true}})
+	e := LoadHistory().Items[0]
+	if e.EpTitle != "Pilot" || e.EpisodeTotal != 9 || e.NextVideoID != "tt1:1:3" || e.WatchedAt.Unix() != later || e.Position != 300 {
+		t.Errorf("row = %+v", e)
+	}
+}
+
+// An anime played signed in takes in its imdb twin watched signed out, which
+// signing out must then leave.
+func TestFoldKeepsOwner(t *testing.T) {
+	freshHist(t)
+	defer SetOwner("")
+	AddHistory(HistoryEntry{ID: "tt5", Name: "A", Type: "series", Season: 1, Episode: 1, VideoID: "tt5:1:1"}, 0)
+	SetOwner("me")
+	AddHistory(HistoryEntry{ID: "kitsu:5", Name: "A", Type: "series", Source: "anime", Season: 1, Episode: 2, VideoID: "tt5:1:2"}, 0)
+	DropAccount("me", func(string) bool { return true })
+	if len(EpisodeStates("kitsu:5")) != 2 {
+		t.Error("what was watched signed out went with the account")
+	}
+}
+
+// A film deleted here stays deleted when only its Library entry changes.
+func TestDeletedFilmStaysOnLibraryChange(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	film := Remote{ID: "tt6", Name: "F", Type: "movie", VideoID: "tt6", At: now - 100, LastWatched: now - 100, Watched: true, Played: true}
+	for _, del := range []func(){func() { ClearShow("tt6") }, func() { ClearHistoryEntry(LoadHistory().Items[0]) }} {
+		ApplyRemote([]Remote{film})
+		if len(LoadHistory().Items) != 1 {
+			t.Fatal("film not pulled")
+		}
+		del()
+		again := film
+		again.At = now + 100
+		ApplyRemote([]Remote{again})
+		if n := len(HistoryShows()); n != 0 {
+			t.Error("deleted film came back")
+		}
+		again.LastWatched = now + 200
+		again.At = now + 200
+		if ApplyRemote([]Remote{again}); len(HistoryShows()) != 1 {
+			t.Error("film watched since the delete is missing")
+		}
+		freshHist(t)
+	}
+}
+
+// Before they were one title, an anime opened both ways was saved as two.
+func TestImdbOpenTakesInOldTwin(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	hist.mu.Lock()
+	hist.load()
+	hist.data.Shows = map[string]*showState{
+		"tt71": {Name: "English A", Type: "series", SeenAt: now - 50, Eps: map[string]*epState{
+			"1:1": {W: true, P: 1400, D: 1440, T: now - 60}, "1:2": {W: true, T: now - 50}, "1:3": {P: 300, D: 1440, T: now - 50}}},
+		"kitsu:71": {Name: "A", Type: "series", Source: "anime", SeenAt: now - 10, Eps: map[string]*epState{
+			"1:1": {P: 200, D: 1440, T: now - 20}, "1:4": {P: 500, D: 1440, T: now - 10}}},
+	}
+	hist.data.Recent = []recentEntry{
+		{ShowID: "kitsu:71", Season: 1, Episode: 4, VideoID: "tt71:1:4", At: now - 10},
+		{ShowID: "kitsu:71", Season: 1, Episode: 1, VideoID: "tt71:1:1", At: now - 20},
+		{ShowID: "tt71", Season: 1, Episode: 3, VideoID: "tt71:1:3", At: now - 50},
+		{ShowID: "tt71", Season: 1, Episode: 1, VideoID: "tt71:1:1", At: now - 60},
+	}
+	hist.reindex()
+	hist.mu.Unlock()
+	SyncFavs([]Favourite{{ID: "tt71", Name: "A", Type: "series"}}, nil)
+
+	st := EpisodeStates("tt71")
+	want := map[[2]int]EpState{{1, 1}: {200, 1440, true}, {1, 2}: {0, 0, true}, {1, 3}: {300, 1440, false}, {1, 4}: {500, 1440, false}}
+	if !maps.Equal(st, want) {
+		t.Errorf("by imdb id: %v, want %v", st, want)
+	}
+	if !maps.Equal(EpisodeStates("kitsu:71"), want) {
+		t.Errorf("by kitsu id: %v", EpisodeStates("kitsu:71"))
+	}
+	if h := LoadHistory().Items; len(h) != 3 || h[0].Name != "A" {
+		t.Errorf("history = %+v, want one row per episode of A", h)
+	}
+	if fl := LoadFavs().Items; len(fl) == 0 || fl[len(fl)-1].ID != "kitsu:71" {
+		t.Error("the favourite didn't follow")
+	}
+}
+
+func TestRemoteBitsByImdbID(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	AddHistory(HistoryEntry{ID: "kitsu:72", Type: "series", Name: "A", VideoID: "tt72:1:1", Season: 1, Episode: 1}, 0)
+	ApplyRemote([]Remote{{ID: "kitsu:72", Type: "series", At: now + 10, Bits: "b"}})
+	if b := RemoteBits("tt72"); !slices.Equal(b, []string{"b"}) {
+		t.Fatalf("bits = %v", b)
+	}
+	ApplyRemoteBits("tt72", "b", map[[2]int]bool{{1, 2}: true})
+	if !EpisodeStates("tt72")[[2]int{1, 2}].Watched {
+		t.Error("the account's tick is missing")
+	}
+}
+
+// The account has it twice, and only the second field can be read.
+func TestSecondRemoteBitsAlone(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	ApplyRemote([]Remote{{ID: "kitsu:73", Type: "series", At: now, Bits: "tt73:0:1:1:x"}, {ID: "kitsu:73", Type: "series", At: now + 1, Bits: "kitsu:73:1:1:x"}})
+	ApplyRemoteBits("kitsu:73", "kitsu:73:1:1:x", map[[2]int]bool{{1, 1}: true})
+	if !EpisodeStates("kitsu:73")[[2]int{1, 1}].Watched {
+		t.Error("its tick is missing")
+	}
+	if b := RemoteBits("kitsu:73"); !slices.Equal(b, []string{"tt73:0:1:1:x"}) {
+		t.Errorf("left to read = %v", b)
+	}
+}
+
+// Three episodes on the TV and into the fourth, which was then carried on
+// here before the next pull.
+func TestTicksFromThereWithNewerPlayHere(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	AddHistory(HistoryEntry{ID: "tt74", Type: "series", Name: "S", VideoID: "tt74:1:4", Season: 1, Episode: 4}, 0)
+	UpdatePosition("tt74:1:4", 900, 1440)
+	ApplyRemote([]Remote{{ID: "tt74", Type: "series", At: now - 60, LastWatched: now - 60, VideoID: "tt74:1:4",
+		Season: 1, Episode: 4, Known: true, Pos: 300, Dur: 1440, Played: true, Bits: "b"}})
+	for _, f := range RemoteBits("tt74") {
+		ApplyRemoteBits("tt74", f, map[[2]int]bool{{1, 1}: true, {1, 2}: true, {1, 3}: true, {1, 4}: false})
+	}
+	st := EpisodeStates("tt74")
+	if !st[[2]int{1, 1}].Watched || !st[[2]int{1, 3}].Watched {
+		t.Errorf("states = %v, want the TV's three ticks", st)
+	}
+	if p := st[[2]int{1, 4}].Position; p != 900 {
+		t.Errorf("resumes at %v, want where it was left here", p)
+	}
+}
+
+// A library played on the account by a file this can't place still gets a
+// row, once, and not again after it is removed here.
+func TestLibraryRowWithoutFile(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	r := Remote{ID: "lib:1", Name: "Pack", Type: "other", Source: "other", Base: "https://lib.test",
+		At: now, LastWatched: now, VideoID: "lib:1", Played: true}
+	rows := func() int {
+		return len(slices.DeleteFunc(LoadHistory().Items, func(e HistoryEntry) bool { return e.ID != "lib:1" }))
+	}
+	ApplyRemote([]Remote{r})
+	if ApplyRemote([]Remote{r}) != 0 {
+		t.Error("read in again with nothing new")
+	}
+	if n := rows(); n != 1 {
+		t.Fatalf("%d rows, want 1", n)
+	}
+	if e := LoadHistory().Items[0]; e.Type != "other" || e.Base != "https://lib.test" || e.Episode != 0 {
+		t.Errorf("row = %+v", e)
+	}
+	ClearHistoryEntry(LoadHistory().Items[0])
+	ApplyRemote([]Remote{r})
+	if n := rows(); n != 0 {
+		t.Errorf("came back after removal: %d rows", n)
+	}
+
+	// Saved before rows were made: the next read adds it.
+	hist.mu.Lock()
+	hist.show("lib:2", stremio.Meta{Name: "Old", Type: "other", Base: "https://lib.test"}).SeenAt = now
+	hist.mu.Unlock()
+	r.ID, r.VideoID = "lib:2", "lib:2"
+	if ApplyRemote([]Remote{r}); len(LoadHistory().Items) != 1 {
+		t.Error("a library saved without a row stays hidden")
+	}
+}
+
+// One played on the account with nothing to resume, by a file this knows,
+// gets a row too, and is listed by title.
+func TestLibraryRowKnownFile(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	ApplyRemote([]Remote{{ID: "lib:3", Name: "Pack", Type: "other", Source: "other", Base: "https://lib.test",
+		At: now, VideoID: "lib:3:27", Season: 0, Episode: 27, Known: true, Played: true}})
+	if h := LoadHistory().Items; len(h) != 1 || h[0].Episode != 27 || h[0].WatchedAt.Unix() != now {
+		t.Fatalf("rows = %+v", h)
+	}
+	if s := HistoryShows(); len(s) != 1 || s[0].ID != "lib:3" {
+		t.Errorf("by title = %+v", s)
+	}
+}
+
+// Another device's tick shows here on the episode the account is at, and on
+// one part played here since, but not on one unticked here since.
+func TestTicksOnPlayedEpisodes(t *testing.T) {
+	freshHist(t)
+	at := time.Now().Unix() + 1000
+	ApplyRemote([]Remote{{ID: "tt1", Name: "Show", Type: "series", At: at, LastWatched: at,
+		VideoID: "tt1:1:1", Season: 1, Episode: 1, Known: true, Bits: "x", Played: true}})
+	hist.data.Shows["tt1"].Eps["1:2"] = &epState{P: 300, D: 1440, T: at + 5}
+	hist.data.Shows["tt1"].Eps["1:3"] = &epState{D: 1440, T: at + 5}
+	ApplyRemoteBits("tt1", "x", map[[2]int]bool{{1, 1}: true, {1, 2}: true, {1, 3}: true})
+	for ep, want := range map[int]bool{1: true, 2: true, 3: false} {
+		if _, _, w := GetPositionByEpisode("tt1", 1, ep); w != want {
+			t.Errorf("episode %d watched = %v, want %v", ep, w, want)
+		}
+	}
+	if p, _, _ := GetPositionByEpisode("tt1", 1, 2); p != 300 {
+		t.Errorf("episode 2 lost its position: %v", p)
+	}
+
+	film := &showState{Type: "movie", Eps: map[string]*epState{"0:0": {P: 300, D: 6000, T: at + 5}}}
+	hist.data.Shows["tt2"] = film
+	ApplyRemote([]Remote{{ID: "tt2", Type: "movie", At: at, VideoID: "tt2", Watched: true}})
+	if e := film.Eps["0:0"]; !e.W || e.P != 300 {
+		t.Errorf("film part played here since = %+v", e)
+	}
+	film.Eps["0:0"] = &epState{D: 6000, T: at + 5}
+	ApplyRemote([]Remote{{ID: "tt2", Type: "movie", At: at, VideoID: "tt2", Watched: true}})
+	if film.Eps["0:0"].W {
+		t.Error("film unticked here since was ticked again")
+	}
+}
+
+// Deleting a show's only row leaves the account's other ticks to be read.
+func TestDeleteRowKeepsUnreadTicks(t *testing.T) {
+	freshHist(t)
+	at := time.Now().Unix()
+	ApplyRemote([]Remote{{ID: "tt1", Name: "Show", Type: "series", At: at, LastWatched: at,
+		VideoID: "tt1:1:2", Season: 1, Episode: 2, Known: true, Bits: "x", Played: true}})
+	ClearHistoryEntry(HistoryEntry{ID: "tt1", Season: 1, Episode: 2})
+	ApplyRemoteBits("tt1", "x", map[[2]int]bool{{1, 1}: true, {1, 2}: true})
+	if _, _, w := GetPositionByEpisode("tt1", 1, 1); !w {
+		t.Error("the other episode's tick went too")
+	}
+	if _, _, w := GetPositionByEpisode("tt1", 1, 2); w {
+		t.Error("the deleted episode's tick came back")
+	}
+}
+
+// Opened again and left part way, a tick keeps the time it was made.
+func TestReplayKeepsTickTime(t *testing.T) {
+	freshHist(t)
+	film := HistoryEntry{ID: "tt1", Name: "F", Type: "movie", VideoID: "tt1"}
+	ep := HistoryEntry{ID: "tt2", Name: "S", Type: "series", Season: 1, Episode: 1, VideoID: "tt2:1:1"}
+	was := time.Now().Unix() - 1000
+	for _, e := range []HistoryEntry{film, ep} {
+		AddHistory(e, 0)
+		UpdatePosition(e.VideoID, 5900, 6000)
+		hist.data.Shows[e.ID].Eps[epKey(e.Season, e.Episode)].T = was
+	}
+	at := func() (film, ep int64) {
+		for _, l := range LocalTitles() {
+			if l.ID == "tt1" && l.MovieWatched {
+				film = l.MovieAt
+			}
+			if l.ID == "tt2" && len(l.WatchedAt) == 1 {
+				ep = l.WatchedAt[0]
+			}
+		}
+		return film, ep
+	}
+	for _, e := range []HistoryEntry{film, ep} {
+		AddHistory(e, 0)
+		UpdatePosition(e.VideoID, 600, 6000)
+		UpdatePosition(e.VideoID, 601, 6000)
+	}
+	if f, e := at(); f != was || e != was {
+		t.Errorf("part way: ticked at %d and %d, want %d", f, e, was)
+	}
+	for _, e := range []HistoryEntry{film, ep} {
+		UpdatePosition(e.VideoID, 5900, 6000)
+	}
+	if f, e := at(); f <= was || e <= was {
+		t.Errorf("watched again: ticked at %d and %d", f, e)
+	}
+}
+
+// An anime whose rows have aged out of the list is still found by its imdb id.
+func TestImdbLinkOutlivesTheList(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{ID: "kitsu:9", Name: "A", Type: "series", Season: 1, Episode: 1, VideoID: "tt9:1:1"}, 0)
+	NoteAlias("kitsu:9", "tt9")
+	hist.mu.Lock()
+	hist.data.Recent = nil
+	hist.reindex()
+	hist.mu.Unlock()
+	if id := LocalID("tt9", ""); id != "kitsu:9" {
+		t.Errorf("tt9 is %s here", id)
+	}
+	if id := AccountID("kitsu:9"); id != "tt9" {
+		t.Errorf("kitsu:9 is %q there", id)
+	}
+}
+
+func TestApplyRemoteNext(t *testing.T) {
+	freshHist(t)
+	rows := func(id string) (n int) {
+		hist.mu.Lock()
+		defer hist.mu.Unlock()
+		for _, r := range hist.data.Recent {
+			if r.ShowID == id {
+				n++
+			}
+		}
+		return n
+	}
+	now := time.Now().Unix()
+	next := func(id string, at, seen int64) Remote {
+		return Remote{ID: id, Name: "Show", Type: "series", Source: "show", At: at, LastWatched: seen,
+			VideoID: id + ":1:2", Season: 1, Episode: 2, Known: true, Next: true}
+	}
+	// Finished here: its row leads there already.
+	AddHistory(HistoryEntry{ID: "tt7301", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 1,
+		VideoID: "tt7301:1:1", NextVideoID: "tt7301:1:2", NextSeason: 1, NextEpisode: 2, Position: 1430, Duration: 1440, Watched: true}, 100)
+	ApplyRemote([]Remote{next("tt7301", now+60, now)})
+	if n := rows("tt7301"); n != 1 {
+		t.Errorf("%d rows for a show finished here", n)
+	}
+	// Deleted here, then changed there without being watched.
+	AddHistory(HistoryEntry{ID: "tt7302", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 1,
+		VideoID: "tt7302:1:1", Position: 600, Duration: 1440}, 100)
+	ClearShow("tt7302")
+	ApplyRemote([]Remote{next("tt7302", now+60, now-60)})
+	if n := rows("tt7302"); n != 0 {
+		t.Errorf("%d rows for a deleted show", n)
+	}
+	ApplyRemote([]Remote{next("tt7302", now+120, now+100)})
+	if n := rows("tt7302"); n != 1 {
+		t.Errorf("%d rows after watching it again there", n)
+	}
+	// Saved by a version without these rows: read again, it gets one.
+	hist.mu.Lock()
+	hist.show("tt7303", stremio.Meta{Name: "Show", Type: "series"}).Eps[epKey(1, 2)] = &epState{T: now + 60}
+	hist.mu.Unlock()
+	ApplyRemote([]Remote{next("tt7303", now+60, now)})
+	if n := rows("tt7303"); n != 1 {
+		t.Errorf("%d rows for a show saved without one", n)
+	}
+}
+
+// History saved before next-up rows is read again from the account.
+func TestOldSyncedReadAgain(t *testing.T) {
+	freshHist(t)
+	os.MkdirAll(filepath.Dir(histFile()), 0700)
+	os.WriteFile(histFile(), []byte(fmt.Sprintf(`{"version":%d,"shows":{},"synced":true}`, historyVer)), 0600)
+	if Synced() {
+		t.Fatal("not read again")
+	}
+	SaveSynced()
+	hist = &historyStore{}
+	if !Synced() {
+		t.Fatal("read again every time")
+	}
+}
+
+// A show with only ticks from the account not read yet is in the by-title
+// view too.
+func TestShowsWithNothingReadYet(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	ApplyRemote([]Remote{
+		{ID: "tt7402", Name: "Ticked", Type: "series", At: now, Bits: "tt7402:1:1:1:eJxiAAQAAP//AAIAAg=="},
+	})
+	got := map[string]bool{}
+	for _, sh := range HistoryShows() {
+		got[sh.ID] = sh.Ticked
+	}
+	if ticked, ok := got["tt7402"]; !ok || !ticked {
+		t.Errorf("ticked there: %v %v", ok, ticked)
 	}
 }

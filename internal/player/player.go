@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,6 +135,7 @@ type PlayRequest struct {
 	MediaType string
 	Label     string
 	URL       string
+	Headers   stremio.Headers // sent with every request for URL
 	Resume    float64
 	Entry     store.HistoryEntry // written to history when playback starts
 	Queue     *stremio.EpQueue   // non-nil for series, drives autoplay
@@ -176,8 +178,11 @@ type Player struct {
 	now     *PlayRequest
 	state   State
 	seq     uint32
+	exited  chan struct{} // closed once the mpv started last has gone
 
 	wmu sync.Mutex // serialises writes to conn
+
+	playMu sync.Mutex // one play or stop at a time, so two can't each start an mpv
 
 	queued     *PlayRequest // plays automatically when the current file ends
 	noAuto     bool         // up next was cleared by hand; autoplay leaves it empty
@@ -359,7 +364,8 @@ func (p *Player) connect() error {
 		return nil
 	}
 
-	c := ipcDial()
+	p.waitClosed()
+	c := dialRunning()
 	if c == nil {
 		if err := p.spawn(); err != nil {
 			return err
@@ -386,6 +392,43 @@ func (p *Player) connect() error {
 	go p.pollPos(c)
 	p.observe()
 	return nil
+}
+
+// dialRunning connects to an mpv left from before, if there is one. One that is
+// closing still takes connections but no commands: it waits for that to finish.
+func dialRunning() net.Conn {
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		c := ipcDial()
+		if c == nil {
+			return nil
+		}
+		ok := answers(c)
+		c.Close()
+		if ok || time.Now().After(end) {
+			return ipcDial()
+		}
+	}
+}
+
+// answers reports whether the mpv on c replies to a command.
+func answers(c net.Conn) bool {
+	c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c.Write([]byte(`{"command":["get_property","pid"],"request_id":1}` + "\n")); err != nil {
+		return false
+	}
+	r := bufio.NewReader(c)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return false
+		}
+		var m struct {
+			ID int `json:"request_id"`
+		}
+		if json.Unmarshal(line, &m) == nil && m.ID == 1 {
+			return true
+		}
+	}
 }
 
 // pollPos reads the playback position once a second. Observing time-pos
@@ -442,8 +485,30 @@ func (p *Player) spawn() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("couldn't start mpv (%s): %w", bin, err)
 	}
-	go cmd.Wait() // don't leave a zombie
+	exited := make(chan struct{})
+	p.mu.Lock()
+	p.exited = exited
+	p.mu.Unlock()
+	go func() {
+		cmd.Wait() // don't leave a zombie
+		close(exited)
+	}()
 	return nil
+}
+
+// waitClosed lets an mpv that's closing finish. It stops answering well before
+// it lets go of its socket, so one started or reached until then is lost.
+func (p *Player) waitClosed() {
+	p.mu.Lock()
+	exited := p.exited
+	p.mu.Unlock()
+	if exited == nil {
+		return
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 // langList joins the setting's languages the way mpv reads them; it doesn't
@@ -465,6 +530,9 @@ func (p *Player) readLoop(c net.Conn) {
 		if len(line) > 0 {
 			var m map[string]any
 			if json.Unmarshal(line, &m) == nil {
+				if m["event"] == "shutdown" {
+					p.gone(c)
+				}
 				p.dispatch(m)
 			}
 		}
@@ -472,13 +540,18 @@ func (p *Player) readLoop(c net.Conn) {
 			break
 		}
 	}
-	p.gone()
+	p.gone(c)
 }
 
-func (p *Player) gone() {
+// gone clears up after the mpv on c, unless a new one has taken its place.
+func (p *Player) gone(c net.Conn) {
 	p.mu.Lock()
-	if p.conn != nil {
-		p.conn.Close()
+	if p.conn != c {
+		p.mu.Unlock()
+		return
+	}
+	if c != nil {
+		c.Close()
 		p.conn = nil
 	}
 	for id, ch := range p.pending {
@@ -581,6 +654,11 @@ func (p *Player) command(args ...any) (map[string]any, error) {
 // than any sane default. Reporting failure at four seconds meant saying a
 // subtitle hadn't loaded while mpv was still loading it.
 func (p *Player) commandWait(wait time.Duration, args ...any) (map[string]any, error) {
+	return p.request(wait, args)
+}
+
+// request sends a command: a list of arguments, or a map of named ones.
+func (p *Player) request(wait time.Duration, command any) (map[string]any, error) {
 	p.mu.Lock()
 	c := p.conn
 	if c == nil {
@@ -592,7 +670,7 @@ func (p *Player) commandWait(wait time.Duration, args ...any) (map[string]any, e
 	p.pending[id] = ch
 	p.mu.Unlock()
 
-	payload, _ := json.Marshal(map[string]any{"command": args, "request_id": id})
+	payload, _ := json.Marshal(map[string]any{"command": command, "request_id": id})
 	payload = append(payload, '\n')
 
 	p.wmu.Lock()
@@ -662,8 +740,6 @@ func (p *Player) dispatch(m map[string]any) {
 	case "end-file":
 		reason, _ := m["reason"].(string)
 		p.onEndFile(reason)
-	case "shutdown":
-		p.gone()
 	}
 }
 
@@ -921,6 +997,14 @@ func (p *Player) onEndFile(reason string) {
 		store.UpdatePosition(now.VideoID, st.Duration, st.Duration)
 		account.Finished(now.track, st.Duration)
 
+		// The last polled position can be well short of the end after a skip,
+		// and closing mpv saves it again.
+		p.mu.Lock()
+		if p.now == now {
+			p.state.Pos = st.Duration
+		}
+		p.mu.Unlock()
+
 		// A queued stream beats everything: you've already chosen, so don't
 		// open a picker or announce anything, just play it. Off the read loop,
 		// since play() sends a command and this handler runs inside it.
@@ -1038,6 +1122,9 @@ func (p *Player) Play(req PlayRequest) tea.Cmd {
 }
 
 func (p *Player) play(req PlayRequest) tea.Msg {
+	p.playMu.Lock()
+	defer p.playMu.Unlock()
+
 	if err := p.connect(); err != nil {
 		return ErrMsg{Err: err}
 	}
@@ -1080,7 +1167,7 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 		p.command("set_property", "force-media-title", "")
 	}
 
-	if _, err := p.command("loadfile", req.URL, "replace"); err != nil {
+	if err := p.load(req); err != nil {
 		p.mu.Lock()
 		p.replacing = false
 		p.state.Loading = false
@@ -1090,18 +1177,55 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 	return StateMsg{State: st}
 }
 
+// load replaces the file in mpv. Headers go with the file, so the next one
+// doesn't get them. Named arguments because mpv 0.38 put another one ahead of
+// the options.
+func (p *Player) load(req PlayRequest) error {
+	if len(req.Headers) == 0 {
+		_, err := p.command("loadfile", req.URL, "replace")
+		return err
+	}
+	_, err := p.request(4*time.Second, map[string]any{
+		"name": "loadfile", "url": req.URL, "flags": "replace",
+		"options": map[string]string{"http-header-fields": headerFields(req.Headers)},
+	})
+	return err
+}
+
+// headerFields is h as mpv's list option, which commas separate.
+func headerFields(h stremio.Headers) string {
+	var out []string
+	for k, v := range h {
+		out = append(out, k+": "+strings.ReplaceAll(v, ",", `\,`))
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
 // Stop quits mpv outright. `stop` alone leaves the window sitting there when
 // the user's mpv.conf sets idle=yes, which looks like the key did nothing.
 func (p *Player) Stop() tea.Cmd {
 	return func() tea.Msg {
+		p.playMu.Lock()
+		defer p.playMu.Unlock()
+
 		p.mu.Lock()
-		now, st := p.now, p.state
+		c, now, st := p.conn, p.now, p.state
 		p.now = nil
 		p.state = State{Alive: st.Alive}
 		p.mu.Unlock()
 
 		record(now, st, true)
 		p.command("quit")
+		// A stream picked before mpv has gone would load into the one closing.
+		for end := time.Now().Add(3 * time.Second); c != nil && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			p.mu.Lock()
+			gone := p.conn != c
+			p.mu.Unlock()
+			if gone {
+				break
+			}
+		}
 		return StateMsg{}
 	}
 }

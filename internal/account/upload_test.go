@@ -60,3 +60,104 @@ func TestUpload(t *testing.T) {
 		t.Error("title with nothing to send went up")
 	}
 }
+
+// The item as read decides, not the list read before it.
+func TestUploadGoesByTheItem(t *testing.T) {
+	f := setup(t)
+	newer := time.Unix(1<<40/1000, 0).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items["tt6"] = accItem("tt6", "movie", newer, `{"timeOffset":42000,"duration":5400000,"video_id":"tt6"}`)
+	f.noMeta = true
+	Upload([]store.Local{{ID: "tt6", Name: "Film", Type: "movie", At: 3000, Pos: 100, Dur: 5400}}, nil)
+	for _, p := range f.puts {
+		if p["_id"] == "tt6" && state(p)["timeOffset"] != 42000.0 {
+			t.Errorf("an older resume point went over the account's: %v", state(p))
+		}
+	}
+}
+
+// Watched here before signing in, then on the TV: the ticks from here go up
+// too, and the TV's resume point stays.
+func TestUploadAddsTicksToNewer(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	ids := episodeIDs(tr.Videos)
+	at := iso(time.Unix(5000, 0))
+	f.items["tt1"] = accItem("tt1", "series", at, `{"watched":"`+encodeWatched([]bool{false, false, true, false, false, false}, ids)+
+		`","video_id":"`+ids[3]+`","timeOffset":600000,"duration":1440000,"lastWatched":"`+at+`"}`)
+	f.items["tt67"] = accItem("tt67", "movie", at, `{"video_id":"tt67","timeOffset":600000,"duration":5400000}`)
+	l := []store.Local{
+		{ID: "tt1", Name: "S", Type: "series", At: 2000, Watched: [][2]int{{1, 1}}, WatchedAt: []int64{2000}, Season: 1, Episode: 2, Pos: 100, Dur: 1440},
+		{ID: "tt67", Name: "F", Type: "movie", At: 2000, MovieWatched: true, Done: true},
+	}
+	vids := func(store.Local) []stremio.Video { return tr.Videos }
+	if n, err := Upload(l, vids); n != 2 || err != nil {
+		t.Fatalf("Upload = %d, %v; want 2", n, err)
+	}
+	var m map[string]any
+	json.Unmarshal(f.items["tt1"], &m)
+	st := state(m)
+	if w, _ := decodeWatched(st["watched"].(string), ids); !w[0] || w[1] || !w[2] {
+		t.Errorf("watched = %v, want 1:1 added to the account's 1:3", w)
+	}
+	if st["video_id"] != ids[3] || st["timeOffset"] != 600000.0 {
+		t.Errorf("resume point = %v, want the account's", st)
+	}
+	m = nil
+	json.Unmarshal(f.items["tt67"], &m)
+	if st := state(m); st["timesWatched"] != 1.0 || st["timeOffset"] != 600000.0 {
+		t.Errorf("film = %v, want it watched with the account's resume point", st)
+	}
+	n := f.putCount()
+	if Upload(l, vids); f.putCount() != n {
+		t.Error("sent again with nothing new")
+	}
+}
+
+// Synced here before and unticked on the TV since: uploading again after
+// signing in leaves the account as it is.
+func TestUploadKeepsNewerOfSynced(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	ids := episodeIDs(tr.Videos)
+	at := iso(time.Unix(5000, 0))
+	f.items["tt1"] = accItem("tt1", "series", at, `{"watched":"`+encodeWatched([]bool{false, false, true, false, false, false}, ids)+
+		`","video_id":"`+ids[3]+`","timeOffset":600000,"duration":1440000,"lastWatched":"`+at+`"}`)
+	l := []store.Local{{ID: "tt1", Name: "S", Type: "series", At: 2000, Watched: [][2]int{{1, 1}}, WatchedAt: []int64{2000},
+		Season: 1, Episode: 2, Pos: 100, Dur: 1440, Acc: Current().Tag()}}
+	n := f.putCount()
+	Upload(l, func(store.Local) []stremio.Video { return tr.Videos })
+	if f.putCount() != n {
+		t.Error("sent a title the account has newer")
+	}
+}
+
+// Sync now leaves alone a title it would send up unchanged: each write moves
+// the item's time.
+func TestSyncNowSkipsUnchanged(t *testing.T) {
+	f := setup(t)
+	newer := time.Unix(1<<40/1000, 0).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items["tt66"] = accItem("tt66", "movie", newer, `{"timeOffset":42000,"duration":5400000,"video_id":"tt66","timesWatched":1}`)
+	upload([]store.Local{{ID: "tt66", Name: "Film", Type: "movie", At: 3000, MovieWatched: true}}, nil, map[string]int64{"tt66": 1000}, false)
+	if f.putCount() != 0 {
+		t.Error("an unchanged title was written")
+	}
+}
+
+// A tick taken off on the website stays off after signing in again: with no
+// sync since, the account's newer copy wins.
+func TestUntickSurvivesSignInAgain(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	field := encodeWatched([]bool{false, true, false, false, false, false}, episodeIDs(tr.Videos))
+	mt := now().Add(time.Hour).Format("2006-01-02T15:04:05.000Z")
+	f.items["tt1"] = accItem("tt1", "series", mt, `{"watched":"`+field+`","video_id":"tt1:1:3"}`)
+	at := now().Add(-24 * time.Hour).Unix()
+	SyncNow([]store.Local{{ID: "tt1", Name: "Show", Type: "series", At: at, Watched: [][2]int{{1, 1}, {1, 2}}, WatchedAt: []int64{at, at}}},
+		func(store.Local) []stremio.Video { return tr.Videos })
+	var it map[string]any
+	json.Unmarshal(f.items["tt1"], &it)
+	w, _ := decodeWatched(state(it)["watched"].(string), episodeIDs(tr.Videos))
+	if w[0] {
+		t.Errorf("unticked episode came back: %v", w)
+	}
+}

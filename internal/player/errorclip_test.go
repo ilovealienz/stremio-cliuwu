@@ -1,6 +1,7 @@
 package player
 
 import (
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -89,7 +90,7 @@ func TestErrorClipKeepsResumePoint(t *testing.T) {
 	record(p.now, p.State(), true)
 	p.Shutdown()
 	p.onEndFile("quit")
-	p.gone()
+	p.gone(nil)
 
 	time.Sleep(20 * time.Millisecond)
 	if pos, dur, w := store.GetPosition(ep.VideoID); pos != 600 || dur != 1500 || w {
@@ -263,5 +264,22 @@ func TestPolledPositionForAnotherFile(t *testing.T) {
 	p.property("time-pos", 5.0, p.now)
 	if p.State().Pos != 0 {
 		t.Fatal("position applied mid-replace")
+	}
+}
+
+// The old mpv's connection ending late leaves a new one's alone.
+func TestOldConnectionEndsLate(t *testing.T) {
+	p := New(store.Config{})
+	old, _ := net.Pipe()
+	cur, far := net.Pipe()
+	p.conn, p.state.Alive = cur, true
+	old.Close()
+	p.readLoop(old)
+	if p.conn != cur || !p.State().Alive {
+		t.Fatal("the new mpv was dropped")
+	}
+	go far.Read(make([]byte, 1))
+	if _, err := cur.Write([]byte("x")); err != nil {
+		t.Fatal(err)
 	}
 }

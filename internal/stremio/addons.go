@@ -30,13 +30,17 @@ func NormalizeManifestURL(raw string) (string, error) {
 
 	// stremio:// deep links are just https with a different scheme
 	s = strings.TrimPrefix(s, "stremio://")
-	if !strings.Contains(s, "://") {
+	bare := !strings.Contains(s, "://")
+	if bare {
 		s = "https://" + s
 	}
 
 	u, err := url.Parse(s)
 	if err != nil {
 		return "", fmt.Errorf("not a url: %v", err)
+	}
+	if bare && loopback(u.Hostname()) {
+		u.Scheme = "http" // an addon on this machine has no certificate
 	}
 	if u.Host == "" {
 		return "", fmt.Errorf("no host in url")
@@ -58,6 +62,18 @@ func NormalizeManifestURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+func loopback(host string) bool {
+	ip := net.ParseIP(host)
+	return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback()
+}
+
+// stremioServer reports whether base is the Stremio app's own server, which
+// lists what the app has on disk.
+func stremioServer(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && loopback(u.Hostname()) && (u.Port() == "11470" || u.Port() == "12470")
+}
+
 // addonLabel is a never-empty display name. Some manifests omit `name`, and an
 // empty string was silently collapsing section headers to blank lines.
 func addonLabel(a Addon) string {
@@ -74,6 +90,9 @@ func addonLabel(a Addon) string {
 }
 
 // addonBase strips /manifest.json, keeping any query for Resource.
+// Base is the url its resources hang off.
+func (a Addon) Base() string { return addonBase(a) }
+
 func addonBase(a Addon) string {
 	u, q, _ := strings.Cut(a.TransportURL, "?")
 	u = strings.TrimSuffix(strings.TrimRight(u, "/"), "/manifest.json")
@@ -81,6 +100,15 @@ func addonBase(a Addon) string {
 		return u + "?" + q
 	}
 	return u
+}
+
+// Bases is each addon's url as Meta.Base has it.
+func (al AddonList) Bases() map[string]bool {
+	out := map[string]bool{}
+	for _, r := range al.Items {
+		out[addonBase(Addon{TransportURL: r.URL})] = true
+	}
+	return out
 }
 
 // Resource joins base and path, with base's query after the path, as Stremio does.
@@ -140,7 +168,7 @@ func CleanErr(err error) error {
 	if errors.As(err, &ue) {
 		host := ""
 		if u, perr := url.Parse(ue.URL); perr == nil {
-			host = u.Host
+			host = CleanText(u.Host) // a redirect can name any
 		}
 		var dns *net.DNSError
 		switch {

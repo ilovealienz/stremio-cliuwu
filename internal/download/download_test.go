@@ -111,6 +111,8 @@ func TestPathEdgeCases(t *testing.T) {
 		"a/../../b.mkv":      "/root/Pack/a/b.mkv",
 		"/abs/start.mkv":     "/root/Pack/abs/start.mkv",
 		"a/ /trailing/ .mkv": "/root/Pack/a/trailing/mkv",
+		"a/b.mkv - 0.27 GB":  "/root/Pack/a/b.mkv",
+		"b - 2 GB":           "/root/Pack/b - 2 GB",
 	} {
 		if got := filepath.ToSlash(LibraryPath("/root", "Pack", rel)); got != want {
 			t.Errorf("%q: got %s, want %s", rel, got, want)
@@ -154,7 +156,7 @@ func TestRemoveWhileActiveLeavesNothing(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "ep.mkv")
 	d := testDownloader(t)
-	d.Add("ep", srv.URL+"/ep.mkv", path)
+	d.Add("ep", srv.URL+"/ep.mkv", path, Source{})
 	for i := 0; i < 200; i++ {
 		if _, err := os.Stat(infoPath(path)); err == nil {
 			break

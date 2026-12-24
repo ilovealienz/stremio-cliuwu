@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
+
 	"stremio-cliuwu/internal/store"
 	"stremio-cliuwu/internal/stremio"
 )
@@ -48,6 +50,10 @@ func TestGenrePickerLeftWithoutChoosing(t *testing.T) {
 	s.Init()
 	if !strings.Contains(s.View(), "needs a genre") {
 		t.Fatalf("view: %q", s.View())
+	}
+	s.w = 45
+	if w := lipgloss.Width(s.View()); w > s.w {
+		t.Errorf("%d wide in a window of %d", w, s.w)
 	}
 }
 

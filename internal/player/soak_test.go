@@ -54,6 +54,10 @@ func TestRealMpvSoak(t *testing.T) {
 		t.Errorf("heap grew from %d KB to %d KB", h0>>10, h1>>10)
 	}
 
+	left := before + 1 // history's save timer
+	if runtime.GOOS == "windows" {
+		left++ // the pipe library keeps one going
+	}
 	p.Quit()
-	waitFor(t, "mpv's goroutines to finish", 5*time.Second, func() bool { return runtime.NumGoroutine() <= before+1 })
+	waitFor(t, "mpv's goroutines to finish", 5*time.Second, func() bool { return runtime.NumGoroutine() <= left })
 }

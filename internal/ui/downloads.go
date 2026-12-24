@@ -47,7 +47,7 @@ func (s *downloadsScreen) Typing() bool { return s.list.Typing() }
 
 func (s *downloadsScreen) SetSize(w, h int) {
 	s.baseScreen.SetSize(w, h)
-	s.list.SetSize(w, h)
+	s.list.SetSize(w, h-1) // the folder line
 }
 
 func (s *downloadsScreen) Footer() string {
@@ -166,6 +166,13 @@ func (s *downloadsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			if i := s.list.Selected(); i >= 0 && i < len(s.items) {
 				label := s.items[i].Label
 				id := s.items[i].ID
+				if s.items[i].State == download.Done {
+					// Its file stays: nothing to confirm.
+					if !ctx.downloader.Remove(id) {
+						return s, toast("already gone")
+					}
+					return s, tea.Batch(toast("removed "+label+" from the list"), downloadTick())
+				}
 				// The confirm pops itself before running this, and defaults to
 				// no, since the partial bytes are gone for good.
 				return s, push(newDestructive("delete",

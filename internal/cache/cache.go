@@ -35,6 +35,16 @@ type TTL[T any] struct {
 	sizeOf   func(T) int
 }
 
+// now is wall time: Go's usual clock stands still while the computer sleeps,
+// which kept yesterday's stream links fresh.
+var now = func() time.Time { return time.Now().Round(0) }
+
+// expired is also true of an entry from the future: the clock was changed.
+func (c *TTL[T]) expired(e cacheEntry[T]) bool {
+	age := now().Sub(e.at)
+	return age < 0 || age > c.ttl
+}
+
 func New[T any](ttl time.Duration, max int) *TTL[T] {
 	return &TTL[T]{items: map[string]cacheEntry[T]{}, ttl: ttl, max: max}
 }
@@ -76,7 +86,7 @@ func (c *TTL[T]) Get(key string) (T, bool) {
 		var zero T
 		return zero, false
 	}
-	if time.Since(e.at) > c.ttl {
+	if c.expired(e) {
 		c.drop(key)
 		var zero T
 		return zero, false
@@ -104,7 +114,7 @@ func (c *TTL[T]) Set(key string, val T) {
 
 	// Expired entries first — they are free to lose.
 	for k, e := range c.items {
-		if time.Since(e.at) > c.ttl {
+		if c.expired(e) {
 			c.drop(k)
 		}
 	}
@@ -119,7 +129,7 @@ func (c *TTL[T]) Set(key string, val T) {
 		c.drop(k)
 	}
 
-	c.items[key] = cacheEntry[T]{val: val, at: time.Now(), bytes: size}
+	c.items[key] = cacheEntry[T]{val: val, at: now(), bytes: size}
 	c.bytes += size
 }
 

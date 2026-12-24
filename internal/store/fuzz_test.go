@@ -109,8 +109,8 @@ func FuzzListFiles(f *testing.F) {
 		os.WriteFile(AddonsFile(), b, 0o644)
 
 		fl := LoadFavs()
-		for i := range fl.Items {
-			RemoveFav(i)
+		for _, x := range fl.Items {
+			RemoveFav(x)
 		}
 		ToggleFav(Favourite{ID: "tt1", Name: "A"})
 

@@ -99,7 +99,8 @@ func FuzzItem(f *testing.F) {
 			if err := json.Unmarshal(b, &out); err != nil {
 				t.Fatalf("wrote bad JSON %s", b)
 			}
-			if _, ok := toRemote(b); !ok {
+			// one from an addon that isn't installed, or with an odd id, is left
+			if r, ok := toRemote(b); !ok && Syncable(r.ID) && stremio.CleanLine(r.ID+r.VideoID) == r.ID+r.VideoID {
 				t.Fatalf("own item unreadable: %s", b)
 			}
 			for k := range in {

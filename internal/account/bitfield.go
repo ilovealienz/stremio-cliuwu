@@ -52,7 +52,7 @@ func released(v stremio.Video) int64 {
 // left as it is.
 func decodeWatched(field string, ids []string) (w []bool, ok bool) {
 	w = make([]bool, len(ids))
-	if field == "" {
+	if blank(field) {
 		return w, true
 	}
 	bits, off, ok := parseField(field, ids)
@@ -67,6 +67,10 @@ func decodeWatched(field string, ids []string) (w []bool, ok bool) {
 	}
 	return w, true
 }
+
+// blank reports a field with nothing in it. Core writes "undefined" for the
+// anchor when it had no episode list.
+func blank(field string) bool { return field == "" || strings.HasPrefix(field, "undefined:") }
 
 // parseField unpacks a watched field. Bit k+off is episode ids[k].
 func parseField(field string, ids []string) (bits []byte, off int, ok bool) {
@@ -132,7 +136,7 @@ func encodeWatched(w []bool, ids []string) string {
 // alone, when the field doesn't line up with this episode list.
 func setWatched(field string, videos []stremio.Video, marks []string, on bool) (string, bool) {
 	ids := episodeIDs(videos)
-	if field == "" {
+	if blank(field) {
 		if !on {
 			return field, false
 		}

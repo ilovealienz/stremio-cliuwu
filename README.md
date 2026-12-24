@@ -8,7 +8,8 @@
 > ```
 
 A terminal Stremio client. Browse your addons' catalogs, pick a stream, and it
-plays in mpv. Keeps track of what you've watched and where you got to.
+plays in mpv. Keeps track of what you've watched and where you got to, and can
+sync that and your favourites with a Stremio account.
 
 [![Watch the demo](preview/screenshot.png)](https://o3o.lol/PfG3bI.mp4)
 
@@ -160,7 +161,8 @@ that setting takes a list, so `eng, en, English` all count as English.
 
 **`D` downloads a stream.** One at a time, resumable, into a folder layout you
 can change in settings. Progress shows at the bottom wherever you are. On the
-downloads screen `x` stops one and `enter` picks it back up, `D` deletes it.
+downloads screen `x` stops one and `enter` picks it back up, `D` deletes it
+(a finished one only leaves the list).
 With [aria2](https://aria2.github.io) installed, **use aria2c** under downloads
 in settings fetches over 4 connections at once. It's off by default and at your
 own risk: some debrid services limit connections and may flag accounts.
@@ -194,6 +196,11 @@ console, otherwise some of the characters come out as boxes.
 And one that isn't a bug — debrid links expire after a while. If a stream won't
 open, press `R` on the stream list to fetch fresh ones.
 
+## Stremio account
+
+Optional. **Sign in** under settings, and what you watch and favourite syncs both
+ways. Turn **auto sync** off to do it only on **sync now**. Addons aren't synced.
+
 ## Config
 
 Everything is in `%APPDATA%\stremio-cliuwu\` on Windows.
@@ -204,6 +211,7 @@ Everything is in `%APPDATA%\stremio-cliuwu\` on Windows.
 | `~/.local/share/stremio-cliuwu/addons.json` | your addon URLs |
 | `~/.local/share/stremio-cliuwu/manifests.json` | each addon's last manifest, for when it's slow to answer |
 | `~/.local/share/stremio-cliuwu/favourites.json` | |
+| `~/.local/share/stremio-cliuwu/account.json` | your Stremio sign-in, keep it private |
 | `~/.local/state/stremio-cliuwu/history.json` | positions and watched state |
 | `~/.local/state/stremio-cliuwu/downloads.json` | |
 
@@ -214,10 +222,9 @@ shouldn't need to touch these by hand.
 
 Rewritten in [Bubble Tea](https://github.com/charmbracelet/bubbletea).
 
-Also dropped the Stremio account login — it used to sign in and pull your addon
-list down, now you just paste the URLs in. Catalogs and search come from your
-installed addons rather than being hardcoded, so adding an addon actually adds
-something to browse.
+Addons are pasted in by URL. Catalogs and search come from your installed addons
+rather than being hardcoded, so adding an addon actually adds something to
+browse.
 
 ## Licence
 

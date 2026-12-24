@@ -1,10 +1,14 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -24,41 +28,128 @@ import (
 // driven, an "other" catalog is just a catalog, and only the leaf differs.
 
 type FileVideo struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Streams []struct {
-		URL string `json:"url"`
-	} `json:"streams"`
+	ID      string           `json:"id"`
+	Title   string           `json:"title"`
+	Streams []stremio.Stream `json:"streams"`
 }
 
-func (v FileVideo) URL() string {
+func (v FileVideo) stream() stremio.Stream {
 	if len(v.Streams) == 0 {
-		return ""
+		return stremio.Stream{}
 	}
-	return v.Streams[0].URL
+	return v.Streams[0]
 }
 
-// FetchFiles pulls the file list for one catalog item.
-func FetchFiles(m stremio.Meta) ([]FileVideo, error) {
-	base := m.Base
-	if base == "" {
-		return nil, fmt.Errorf("no addon recorded for %s", m.Name)
-	}
-	mediaType := m.Type
-	if mediaType == "" {
-		mediaType = "other"
+func (v FileVideo) URL() string { return v.stream().URL }
+
+// FetchFiles pulls the file list for one catalog item from its addon, or
+// when that has been removed, from the first other that has it.
+func FetchFiles(addons []stremio.Addon, m stremio.Meta) ([]FileVideo, error) {
+	mediaType := libraryType(addons, m)
+	bases := []string{m.Base}
+	if m.Base == "" {
+		bases = stremio.MetaBases(addons, mediaType, m.ID)
 	}
 
-	var resp struct {
-		Meta struct {
-			Videos []FileVideo `json:"videos"`
-		} `json:"meta"`
+	var failed error
+	for _, base := range bases {
+		var resp struct {
+			Meta struct {
+				Videos []FileVideo `json:"videos"`
+			} `json:"meta"`
+		}
+		u := stremio.Resource(base, fmt.Sprintf("/meta/%s/%s.json", url.PathEscape(mediaType), url.PathEscape(m.ID)))
+		err := stremio.GetJSON(u, &resp)
+		if err == nil && (m.Base != "" || len(resp.Meta.Videos) > 0) {
+			return resp.Meta.Videos, nil
+		}
+		var he *stremio.HTTPError
+		if failed == nil && (m.Base != "" || !errors.As(err, &he) || he.Code != http.StatusNotFound) {
+			failed = err
+		}
 	}
-	u := stremio.Resource(base, fmt.Sprintf("/meta/%s/%s.json", mediaType, url.PathEscape(m.ID)))
-	if err := stremio.GetJSON(u, &resp); err != nil {
-		return nil, err
+	if failed == nil {
+		failed = errors.New("none of your addons has it")
 	}
-	return resp.Meta.Videos, nil
+	return nil, failed
+}
+
+// libraryType is what a library's addon calls it. History keeps every library
+// as "other".
+func libraryType(addons []stremio.Addon, m stremio.Meta) string {
+	if m.Type != "" && m.Type != "other" {
+		return m.Type
+	}
+	for i := range addons {
+		if b, kind := stremio.Claimant(addons[i:i+1], "other", m.ID); kind != "" && (m.Base == "" || b == m.Base) {
+			return kind
+		}
+	}
+	return "other"
+}
+
+// fileLink asks for the link of a file listed without one, as AIOStreams
+// lists them. The library's own addon is asked if it serves links.
+func fileLink(addons []stremio.Addon, m stremio.Meta, id string) (stremio.Stream, bool) {
+	kind := libraryType(addons, m)
+	own := slices.DeleteFunc(slices.Clone(addons), func(a stremio.Addon) bool {
+		return a.Base() != m.Base
+	})
+	if len(own) == 0 || !own[0].SupportsStream(kind, id) {
+		own = addons
+	}
+	streams, _ := stremio.GetStreams(own, kind, id)
+	for _, st := range streams {
+		if st.URL != "" {
+			return st, true
+		}
+	}
+	return stremio.Stream{}, false
+}
+
+type linksMsg struct {
+	id    poster.AsyncID
+	links map[int]stremio.Stream
+	then  func() tea.Cmd
+}
+
+// withLinks runs then once the files picked have their links, asking for
+// those listed without, four at a time.
+func (s *fileListScreen) withLinks(picked []int, then func() tea.Cmd) tea.Cmd {
+	var need []int
+	for _, i := range picked {
+		if s.videos[i].URL() == "" {
+			need = append(need, i)
+		}
+	}
+	if len(need) == 0 {
+		return then()
+	}
+	id, m, addons := s.id, s.meta, ctx.addons
+	ids := make([]string, len(need))
+	for k, i := range need {
+		ids[k] = s.videos[i].ID
+	}
+	return tea.Batch(toast("asking for links…"), func() tea.Msg {
+		var mu sync.Mutex
+		links := map[int]stremio.Stream{}
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for k, i := range need {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem; wg.Done() }()
+				if st, ok := fileLink(addons, m, ids[k]); ok {
+					mu.Lock()
+					links[i] = st
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		return linksMsg{id: id, links: links, then: then}
+	})
 }
 
 // commonDirPrefix finds the directory prefix shared by every path, so the
@@ -131,6 +222,9 @@ type fileListScreen struct {
 	list   listModel
 	busy   busy
 	loaded bool
+	asked  bool // links are being asked for, for a download
+
+	last store.HistoryEntry // the file to land on, when opened from history
 }
 
 func newFileListScreen(m stremio.Meta) *fileListScreen {
@@ -147,14 +241,26 @@ func newFileListScreen(m stremio.Meta) *fileListScreen {
 }
 
 func (s *fileListScreen) Init() tea.Cmd {
-	id, m := s.id, s.meta
+	if ctx.loading && s.meta.Base == "" {
+		return s.busy.start("loading addons…") // resume asks them
+	}
+	id, m, addons := s.id, s.meta, ctx.addons
 	return tea.Batch(
 		s.busy.start("loading files…"),
 		func() tea.Msg {
-			v, err := FetchFiles(m)
+			v, err := FetchFiles(addons, m)
 			return filesMsg{id: id, videos: v, err: err}
 		},
 	)
+}
+
+// resume asks again for files that were still loading.
+func (s *fileListScreen) resume() tea.Cmd {
+	s.asked = false // the links went to the screen on top
+	if s.loaded {
+		return nil
+	}
+	return s.Init()
 }
 
 func (s *fileListScreen) Title() string { return s.meta.Name }
@@ -220,6 +326,7 @@ func (s *fileListScreen) request(idx int) player.PlayRequest {
 		MediaType: "other",
 		Label:     file,
 		URL:       v.URL(),
+		Headers:   v.stream().BehaviorHints.ProxyHeaders,
 		Retry:     true, // in your debrid library, so it's cached
 		Entry: store.HistoryEntry{
 			Name: name, ID: s.meta.ID, Type: "other",
@@ -231,6 +338,40 @@ func (s *fileListScreen) request(idx int) player.PlayRequest {
 	}
 }
 
+// play offers to carry on a file left part way through.
+func (s *fileListScreen) play(idx int) tea.Cmd {
+	req := s.request(idx)
+	pos, dur, _ := store.GetPosition(req.VideoID)
+	if dur <= 0 { // too far back in history to be known by its id
+		pos, dur, _ = store.GetPositionByEpisode(s.meta.ID, 0, req.Entry.Episode)
+	}
+	if !store.HasResumePoint(pos, dur) {
+		pos = 0
+	}
+	return resumeOrStart(req.Label, pos, func(at float64) tea.Cmd {
+		req.Resume = at
+		return ctx.player.Play(req)
+	})
+}
+
+// focusLast opens the folder of the file last played and lands on it.
+func (s *fileListScreen) focusLast() {
+	idx := slices.IndexFunc(s.videos, func(v FileVideo) bool { return v.ID == s.last.VideoID })
+	if s.last.VideoID == "" {
+		idx = s.last.Episode - 1
+	}
+	if idx < 0 || idx >= len(s.videos) {
+		return
+	}
+	s.dir = s.rel[idx][:strings.LastIndex(s.rel[idx], "/")+1]
+	s.rebuild()
+	for i, r := range s.rows {
+		if !r.dir && r.idx == idx {
+			s.list.Focus(i)
+		}
+	}
+}
+
 // queueNext lines a file up to follow whatever is playing — the same n as on
 // the stream picker. A season pack is the case it exists for: you're on
 // episode one and want the next without going anywhere.
@@ -239,7 +380,12 @@ func (s *fileListScreen) queueNext(idx int) tea.Cmd {
 		return toastErr("nothing is playing to queue behind")
 	}
 	if s.videos[idx].URL() == "" {
-		return toastErr("no stream url for that file")
+		return s.withLinks([]int{idx}, func() tea.Cmd {
+			if s.videos[idx].URL() == "" {
+				return toastErr("no stream url for that file")
+			}
+			return s.queueNext(idx)
+		})
 	}
 
 	req := s.request(idx)
@@ -280,6 +426,10 @@ func (s *fileListScreen) queue(picked []int) tea.Cmd {
 	if ctx.cfg.DownloadDir == "" {
 		return toastErr("set a download location in settings first")
 	}
+	if slices.ContainsFunc(picked, func(i int) bool { return s.videos[i].URL() == "" }) && !s.asked {
+		s.asked = true // once: those still without one are skipped
+		return s.withLinks(picked, func() tea.Cmd { s.asked = false; return s.queue(picked) })
+	}
 
 	queued, skipped := 0, 0
 	for _, i := range picked {
@@ -289,7 +439,7 @@ func (s *fileListScreen) queue(picked []int) tea.Cmd {
 			continue
 		}
 		path := download.LibraryPath(ctx.cfg.DownloadDir, s.meta.Name, s.rel[i])
-		if _, ok := ctx.downloader.Add(download.BaseName(s.rel[i]), v.URL(), path); ok {
+		if _, ok := ctx.downloader.Add(download.BaseName(s.rel[i]), v.URL(), path, source(v.stream())); ok {
 			queued++
 		} else {
 			skipped++
@@ -385,10 +535,6 @@ func (s *fileListScreen) rebuild() {
 				it.Sub = d
 			}
 		}
-		if s.videos[r.idx].URL() == "" {
-			it.Badge = grey("no url")
-			it.Dim = true
-		}
 		items[i] = it
 	}
 	s.list.SetItems(items)
@@ -414,8 +560,19 @@ func (s *fileListScreen) up() bool {
 
 func (s *fileListScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
-	case filesMsg:
+	case addonsReadyMsg:
+		return s, s.resume()
+
+	case linksMsg:
 		if m.id != s.id {
+			return s, nil
+		}
+		for i, st := range m.links {
+			s.videos[i].Streams = []stremio.Stream{st}
+		}
+		return s, m.then()
+	case filesMsg:
+		if m.id != s.id || s.loaded {
 			return s, nil
 		}
 		s.busy.stop()
@@ -442,6 +599,7 @@ func (s *fileListScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 
 		s.rebuild()
+		s.focusLast()
 		return s, nil
 
 	case tea.KeyMsg:
@@ -475,14 +633,14 @@ func (s *fileListScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				s.rebuild()
 				return s, nil
 			}
-			v := s.videos[s.rows[i].idx]
-			if v.URL() == "" {
-				return s, toastErr("no stream url for that file")
-			}
 			s.list.ClearNum()
-
-			req := s.request(s.rows[i].idx)
-			return s, tea.Sequence(toast("loading "+req.Label+"…"), ctx.player.Play(req))
+			idx := s.rows[i].idx
+			return s, s.withLinks([]int{idx}, func() tea.Cmd {
+				if s.videos[idx].URL() == "" {
+					return toastErr("no stream url for that file")
+				}
+				return s.play(idx)
+			})
 		case "n":
 			if i := s.list.Selected(); i >= 0 && i < len(s.rows) && !s.rows[i].dir {
 				return s, s.queueNext(s.rows[i].idx)

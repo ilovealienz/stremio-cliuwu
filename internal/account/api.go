@@ -32,7 +32,7 @@ type apiError struct {
 
 func (e *apiError) Error() string {
 	if e.Message != "" {
-		return "stremio: " + strings.ToLower(e.Message)
+		return "stremio: " + strings.ToLower(stremio.CleanLine(e.Message))
 	}
 	return fmt.Sprintf("stremio: error %d", e.Code)
 }
@@ -200,8 +200,8 @@ func getItem(key, id string) ([]byte, error) {
 	return nil, nil
 }
 
-func putItem(key string, item json.RawMessage) error {
-	return putItems(key, []json.RawMessage{item})
+func putItem(key string, item, was json.RawMessage) error {
+	return putItems(key, []json.RawMessage{item}, []json.RawMessage{was})
 }
 
 // batch is how many items go in one datastore call.
@@ -234,12 +234,13 @@ func getItems(key string, ids []string) ([]json.RawMessage, error) {
 	return items, err
 }
 
-func putItems(key string, items []json.RawMessage) error {
+// putItems sends items, made from was, the account's copies as just read.
+func putItems(key string, items, was []json.RawMessage) error {
 	err := post("datastorePut", map[string]any{
 		"authKey": key, "collection": "libraryItem", "changes": items,
 	}, nil)
 	if err == nil {
-		sent(items)
+		sent(items, was)
 	}
 	return err
 }

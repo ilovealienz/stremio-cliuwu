@@ -26,7 +26,19 @@ func LockInstance() error {
 		return err
 	}
 	held = f
+	removeTemps()
 	return nil
+}
+
+// removeTemps clears up after saves cut short by a kill. The files can hold
+// addon urls and the account key.
+func removeTemps() {
+	for _, dir := range []string{ConfigDir(), DataDir(), StateDir()} {
+		left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
+		for _, f := range left {
+			os.Remove(f)
+		}
+	}
 }
 
 // UnlockInstance lets another copy start.

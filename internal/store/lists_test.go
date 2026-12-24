@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"stremio-cliuwu/internal/stremio"
@@ -82,8 +83,11 @@ func TestFavourites(t *testing.T) {
 	if fl := LoadFavs(); len(fl.Items) != 1 || fl.Items[0].Season != 0 {
 		t.Fatalf("favs = %+v", fl.Items)
 	}
-	RemoveFav(5)
-	RemoveFav(0)
+	RemoveFav(s3)
+	if len(LoadFavs().Items) != 1 {
+		t.Fatal("removed the show for its season")
+	}
+	RemoveFav(show)
 	if len(LoadFavs().Items) != 0 {
 		t.Fatal("not removed")
 	}
@@ -93,12 +97,13 @@ func TestExpandPath(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	t.Setenv("MEDIA", "/srv/media")
 	cases := map[string]string{
-		"":                "",
-		"  ~  ":           home,
-		"~/Videos":        filepath.Join(home, "Videos"),
-		"$MEDIA/films/":   "/srv/media/films",
-		"/a/../b/./c":     "/b/c",
-		"relative/dir//x": "relative/dir/x",
+		`"/opt/my mpv/mpv"`: "/opt/my mpv/mpv",
+		"":                  "",
+		"  ~  ":             home,
+		"~/Videos":          filepath.Join(home, "Videos"),
+		"$MEDIA/films/":     "/srv/media/films",
+		"/a/../b/./c":       "/b/c",
+		"relative/dir//x":   "relative/dir/x",
 	}
 	if runtime.GOOS == "windows" {
 		cases["%MEDIA%/films"] = "/srv/media/films"
@@ -254,5 +259,36 @@ func TestContinue(t *testing.T) {
 	InvalidateInProgress()
 	if c := ContinueTarget(); c != nil {
 		t.Fatalf("nothing left, got %+v", c)
+	}
+}
+
+// Removing an addon takes its url, key and all, out of the saved files. The
+// titles and what was watched stay, as do other addons' urls.
+func TestRemovedAddonLeavesNoKey(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	const gone, kept = "https://a.example/SECRET", "https://b.example/OTHER?k=1"
+	AddAddonRef(gone + "/manifest.json")
+	AddAddonRef("https://b.example/OTHER/manifest.json?k=1")
+	for id, base := range map[string]string{"lib1": gone, "lib2": kept} {
+		ToggleFav(Favourite{ID: id, Name: id, Type: "other", Base: base})
+		AddHistory(HistoryEntry{ID: id, Name: id, Type: "other", VideoID: id + "f", Episode: 1, Base: base}, 100)
+	}
+	RemoveAddonRef(0)
+	FlushHistory()
+
+	for _, f := range []string{favsFile(), histFile(), AddonsFile()} {
+		b, err := os.ReadFile(f)
+		if err != nil || strings.Contains(string(b), "SECRET") || !strings.Contains(string(b), "OTHER") {
+			t.Errorf("%s: %v\n%s", filepath.Base(f), err, b)
+		}
+	}
+	if n := len(LoadFavs().Items); n != 2 {
+		t.Errorf("%d favourites left", n)
+	}
+	if n := len(LoadHistory().Items); n != 2 {
+		t.Errorf("%d history rows left", n)
 	}
 }

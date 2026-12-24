@@ -47,6 +47,17 @@ func VideoAired(v Video) bool {
 	return !t.After(time.Now())
 }
 
+// Aired is the episodes that are out.
+func Aired(vs []Video) []Video {
+	out := make([]Video, 0, len(vs))
+	for _, v := range vs {
+		if VideoAired(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 // FmtVideoID turns "tt1234:2:5" or "kitsu:123:7" into "S02E05".
 // KitsuIDOf pulls the numeric id out of a kitsu meta id, or returns "".
 func KitsuIDOf(id string) string {

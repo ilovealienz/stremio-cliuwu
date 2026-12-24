@@ -3,6 +3,7 @@ package account
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,13 +27,20 @@ var (
 	seenMu sync.Mutex
 	seen   map[string]int64 // item id: _mtime in ms when last read or sent
 	lib    map[string]bool  // ids in the account's Library, as last known
+	passed map[string]bool  // ids in seen that no addon claimed
+	pulled bool             // seen is from a whole pull since signing in
+	unread map[string]bool  // ids sent on top of another device's change, not read yet
 )
 
 func seenFile() string { return filepath.Join(store.StateDir(), "account-sync.json") }
 
 type syncState struct {
-	Seen map[string]int64 `json:"seen"`
-	Lib  []string         `json:"lib,omitempty"`
+	Seen   map[string]int64 `json:"seen"`
+	Pulled bool             `json:"pulled,omitempty"`
+	Lib    []string         `json:"lib,omitempty"`
+
+	Passed []string `json:"passed"`
+	Unread []string `json:"unread,omitempty"`
 }
 
 func loadSeen() {
@@ -40,10 +48,10 @@ func loadSeen() {
 		return
 	}
 	var st syncState
-	if b, err := os.ReadFile(seenFile()); err == nil {
+	if b, err := store.ReadFile(seenFile()); err == nil {
 		json.Unmarshal(b, &st)
 	}
-	seen = st.Seen
+	seen, pulled = st.Seen, st.Pulled
 	if seen == nil {
 		seen = map[string]int64{}
 	}
@@ -51,10 +59,33 @@ func loadSeen() {
 	for _, id := range st.Lib {
 		lib[id] = true
 	}
+	passed = map[string]bool{}
+	for _, id := range st.Passed {
+		passed[id] = true
+	}
+	unread = map[string]bool{}
+	for _, id := range st.Unread {
+		unread[id] = true
+	}
+	if st.Passed == nil { // saved before these were kept apart
+		for id := range seen {
+			if !Syncable(id) {
+				passed[id] = true
+			}
+		}
+	}
 }
 
 func saveSeen() error {
-	st := syncState{Seen: seen}
+	st := syncState{Seen: seen, Pulled: pulled, Passed: []string{}}
+	for id := range passed {
+		st.Passed = append(st.Passed, id)
+	}
+	slices.Sort(st.Passed)
+	for id := range unread {
+		st.Unread = append(st.Unread, id)
+	}
+	slices.Sort(st.Unread)
 	for id := range lib {
 		st.Lib = append(st.Lib, id)
 	}
@@ -77,11 +108,22 @@ func forgetSeen() {
 	pullMu.Unlock()
 }
 
-// sent notes our own pushes, so the next pull doesn't read them back.
-func sent(items []json.RawMessage) {
+// sent notes our own pushes, so the next pull doesn't read them back, unless
+// was, what they were made from, has another device's change not read yet.
+func sent(items, was []json.RawMessage) {
 	seenMu.Lock()
 	defer seenMu.Unlock()
 	loadSeen()
+	for _, raw := range was {
+		var h itemHead
+		if json.Unmarshal(raw, &h) != nil {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, h.MTime); err == nil && seen[h.ID] != t.UnixMilli() {
+			unread[h.ID] = true
+		}
+	}
+	n := len(lib)
 	for _, raw := range items {
 		var h itemHead
 		if json.Unmarshal(raw, &h) != nil {
@@ -89,8 +131,61 @@ func sent(items []json.RawMessage) {
 		}
 		if t, err := time.Parse(time.RFC3339, h.MTime); err == nil {
 			seen[h.ID] = t.UnixMilli()
+			delete(passed, h.ID)
 		}
-		setLib(h.ID, !h.Removed)
+		if !unread[h.ID] {
+			setLib(h.ID, !h.Removed)
+		}
+	}
+	if len(lib) != n {
+		saveLib()
+	}
+}
+
+// errMissing is an item the account had at the last sync and didn't answer
+// with now. It never loses items, so writing a new one would drop its ticks.
+var errMissing = errors.New("the account didn't answer with a title it has")
+
+func known(id string) bool {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	return seen[id] != 0
+}
+
+// favsOf lists the favourites kept here for the account's id. An anime played
+// by two of its parts is two titles, and either may have the favourite.
+func favsOf(acc string) (out []string) {
+	for _, f := range store.LoadFavs().Items {
+		if f.Season == 0 && (f.ID == acc || slices.Contains(store.Aliases(f.ID), acc)) {
+			out = append(out, f.ID)
+		}
+	}
+	return out
+}
+
+func inLibrary(id string) bool {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	return lib[id]
+}
+
+// noteLib is setLib for a favourite just sent.
+func noteLib(id string, in bool) {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	setLib(id, in)
+	saveLib()
+}
+
+// saveLib keeps a change to lib over a restart: without it, a favourite sent
+// and then taken off on another device would stay here. History goes first,
+// as after a pull.
+func saveLib() {
+	if store.FlushHistory() == nil {
+		saveSeen()
 	}
 }
 
@@ -122,10 +217,13 @@ func pull(force bool) (int, error) {
 	if !signedIn() || playing() {
 		return 0, nil
 	}
+	if !pendingRead() {
+		return 0, errPending
+	}
 	pullMu.Lock()
 	defer pullMu.Unlock()
-	t := now()
-	if !force && t.Sub(lastPull) < pullEvery {
+	t := now().Round(0) // wall time, which goes on while the computer sleeps
+	if d := t.Sub(lastPull); !force && d >= 0 && d < pullEvery {
 		return 0, nil
 	}
 	lastPull = t
@@ -137,16 +235,33 @@ func pull(force bool) (int, error) {
 	}
 	seenMu.Lock()
 	loadSeen()
+	if len(rows) == 0 && len(seen) > 0 {
+		// The account never loses items: an empty list is a bad answer.
+		seenMu.Unlock()
+		return 0, errors.New("the account answered with an empty library")
+	}
+	if !store.Synced() {
+		// An older version saved history since. Titles deleted there stay
+		// deleted; the rest are read again.
+		for id := range seen {
+			if store.Has(id) {
+				delete(seen, id)
+			}
+		}
+	}
 	var ids []string
+	was := map[string]int64{}
 	for id, ms := range rows {
-		if seen[id] != ms {
+		if seen[id] != ms || unread[id] {
 			ids = append(ids, id)
+			was[id] = seen[id]
 		}
 	}
 	seenMu.Unlock()
 	slices.Sort(ids)
 
 	n := 0
+	noFiles := map[string]int{} // addon: file lists in a row that failed to load
 	for len(ids) > 0 {
 		chunk := ids[:min(batch, len(ids))]
 		ids = ids[len(chunk):]
@@ -154,15 +269,42 @@ func pull(force bool) (int, error) {
 		if err != nil {
 			return n, pullErr(err)
 		}
+		if Current().Key != key {
+			return n, nil // signed out meanwhile
+		}
 		rs := make([]store.Remote, 0, len(raws))
 		var acc []string // the account's id for each of rs
 		var kitsu []store.Remote
 		var kacc []string
 		owner := map[string]string{} // imdb id: the title its kitsu entries go to
+		got := map[string]bool{}     // read, and not waiting to be sent: seen
+		none := map[string]bool{}    // no addon claims it
 		for _, raw := range raws {
 			r, ok := toRemote(raw)
-			if !ok || pending(r.ID) {
+			if r.ID != "" && !pending(r.ID) {
+				got[r.ID] = true
+				none[r.ID] = !Syncable(r.ID) && r.Base == ""
+			}
+			if !ok || !got[r.ID] {
 				continue
+			}
+			r.Since = was[r.ID] / 1000
+			if r.Type == "other" && r.Played && Files != nil && !store.KnowsVideo(r.ID, r.VideoID) {
+				// History knows a library file by its place in the list.
+				var files []string
+				err := errNoFiles
+				if noFiles[r.Base] < downAfter { // else the addon is down
+					files, err = Files(r.ID, r.Base)
+				}
+				if err != nil && !answered(err) {
+					noFiles[r.Base]++
+					delete(got, r.ID) // read again at the next pull
+					continue
+				}
+				noFiles[r.Base] = 0
+				if i := slices.Index(files, r.VideoID); i >= 0 {
+					r.Season, r.Episode, r.Known = 0, i+1, true
+				}
 			}
 			if k, ok := kitsuEp(r); ok {
 				// Every part of a long anime is one title here, as when played.
@@ -193,20 +335,34 @@ func pull(force bool) (int, error) {
 		var add []store.Favourite
 		var drop []string
 		seenMu.Lock()
+		if Current().Key != key {
+			seenMu.Unlock()
+			return n, nil
+		}
 		for i, r := range rs {
-			if r.Type != "movie" && r.Type != "series" {
-				continue
+			if r.Type != "movie" && r.Type != "series" && r.Type != "other" || seen[acc[i]] != was[acc[i]] {
+				continue // sent since this was read: older than what is here
 			}
 			switch {
 			case r.Library && !lib[acc[i]]:
-				add = append(add, store.Favourite{Name: r.Name, ID: r.ID, Type: r.Type, Source: r.Source})
+				if len(favsOf(acc[i])) > 0 {
+					break // kept as another part of the same anime
+				}
+				add = append(add, store.Favourite{Name: r.Name, ID: r.ID, Type: r.Type, Source: r.Source, Base: r.Base})
 			case !r.Library && lib[acc[i]]:
-				drop = append(drop, r.ID)
+				drop = append(append(drop, r.ID), favsOf(acc[i])...)
 			}
 			setLib(acc[i], r.Library)
 		}
 		for _, id := range chunk {
-			seen[id] = rows[id]
+			if got[id] && seen[id] == was[id] {
+				seen[id] = rows[id]
+				delete(passed, id)
+				delete(unread, id)
+				if none[id] {
+					passed[id] = true
+				}
+			}
 		}
 		seenMu.Unlock()
 		// A title here kept as two account items stays a favourite while
@@ -216,7 +372,10 @@ func pull(force bool) (int, error) {
 			defer seenMu.Unlock()
 			return lib[id] || slices.ContainsFunc(store.Aliases(id), func(a string) bool { return lib[a] })
 		})
-		n += store.SyncFavs(add, drop)
+		favs, err := store.SyncFavs(add, drop)
+		if n += favs; err != nil {
+			return n, err
+		}
 		for i, r := range rs {
 			store.NoteAlias(r.ID, acc[i])
 		}
@@ -225,16 +384,30 @@ func pull(force bool) (int, error) {
 		}
 	}
 
+	// Saved before what was read is: a kill in between would leave these
+	// titles marked as read but not in history.
+	if err := store.SaveSynced(); err != nil {
+		return n, err
+	}
+
 	seenMu.Lock()
 	defer seenMu.Unlock()
+	if Current().Key != key {
+		return n, nil
+	}
 	for id := range seen {
 		if _, ok := rows[id]; !ok {
 			delete(seen, id)
 			delete(lib, id)
+			delete(passed, id)
+			delete(unread, id)
 		}
 	}
+	pulled = true
 	return n, saveSeen()
 }
+
+var errNoFiles = errors.New("the addon isn't answering")
 
 // pullErr says once that the sign-in has expired. Other failures stay
 // quiet: the next pull tries again.
@@ -253,14 +426,31 @@ func toRemote(raw []byte) (store.Remote, bool) {
 		return store.Remote{}, false
 	}
 	h, s := it.head, it.st
-	r := store.Remote{ID: h.ID, Name: h.Name, Type: h.Type, At: unix(h.MTime), Library: !h.Removed,
+	r := store.Remote{ID: h.ID, Name: stremio.CleanLine(h.Name), Type: h.Type, At: unix(h.MTime), Library: !h.Removed,
 		LastWatched: unix(deref(s.LastWatched)), VideoID: it.video(), Bits: deref(s.Watched)}
-	if h.ID == "" || r.At == 0 {
+	if h.ID == "" || r.At == 0 || stremio.CleanLine(r.ID+r.VideoID) != r.ID+r.VideoID {
 		return r, false
 	}
-	r.Source = source(h.ID, h.Type)
+	// Marking a season not all aired on stremio moves it to a date to come.
+	r.LastWatched = min(r.LastWatched, r.At)
+	if r.Source = source(h.ID, h.Type); !Syncable(h.ID) {
+		// An addon's own title: opened through that addon.
+		if Claimed != nil {
+			r.Base, _ = Claimed(h.Type, h.ID)
+		}
+		switch {
+		case r.Base == "":
+			return r, false
+		case h.Type == "movie":
+			r.Source = "movie"
+		case h.Type == "series":
+			r.Source = "show"
+		default:
+			r.Type, r.Source = "other", "other" // a library entry's files
+		}
+	}
 	if h.Type == "movie" {
-		r.Watched = s.TimesWatched > 0 || s.FlaggedWatched > 0
+		r.Watched = s.TimesWatched > 0 // stremio leaves flaggedWatched when it's unticked
 	} else {
 		r.Season, r.Episode, r.Known = episodeOf(h.ID, r.VideoID)
 	}
@@ -269,7 +459,10 @@ func toRemote(raw []byte) (store.Remote, bool) {
 	if (!h.Removed || h.Temp) && s.TimeOffset > 1000 && s.Duration >= minLen*1000 {
 		r.Pos, r.Dur = s.TimeOffset/1000, s.Duration/1000
 	}
-	r.Played = s.TimesWatched > 0 || r.Pos > 0
+	r.Played = s.TimesWatched > 0 || r.Pos > 0 ||
+		r.Type == "other" && r.LastWatched > 0 && r.VideoID != "" && r.VideoID != r.ID // a library file opened there
+	// Only films get timesWatched from here, so for a show it can be 0.
+	r.Next = !r.Played && r.Type == "series" && (!h.Removed || h.Temp) && s.TimeOffset == 1
 	return r, true
 }
 
@@ -311,7 +504,7 @@ func unix(s string) int64 {
 func episodeOf(show, video string) (season, episode int, ok bool) {
 	rest, found := strings.CutPrefix(video, show+":")
 	a, b, two := strings.Cut(rest, ":")
-	if found && !two && source(show, "series") == "anime" {
+	if found && !two && Syncable(show) && source(show, "series") == "anime" {
 		a, b, two = "1", rest, true
 	}
 	if !found || !two {
@@ -329,6 +522,12 @@ func episodeOf(show, video string) (season, episode int, ok bool) {
 // list is known.
 // A title the account has twice keeps an episode watched if either has it.
 func ApplyBits(id string, videos []stremio.Video) {
+	if strings.HasPrefix(id, "kitsu:") {
+		// Watched on another device, it came in under its imdb id.
+		if i := slices.IndexFunc(videos, func(v stremio.Video) bool { return imdbOf(v.ID) != "" }); i >= 0 {
+			store.Adopt(id, videos[i].ID)
+		}
+	}
 	fields := store.RemoteBits(id)
 	read := make([]map[[2]int]bool, len(fields))
 	either := map[[2]int]bool{}
@@ -374,11 +573,23 @@ func readField(field string, videos []stremio.Video) map[[2]int]bool {
 	}
 	out := make(map[[2]int]bool, len(ids))
 	for i, vid := range ids {
-		if v := byID[vid]; v.Episode > 0 {
+		if v := byID[vid]; v.Episode > 0 || v.Season > 0 {
 			out[[2]int{v.Season, v.Episode}] = w[i]
 		}
 	}
 	return out
+}
+
+// AddonsChanged has titles no addon claimed read again at the next pull:
+// one may now.
+func AddonsChanged() {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	for id := range passed {
+		delete(seen, id)
+	}
+	clear(passed)
 }
 
 // PullNow pulls whatever the setting, for a fresh sign-in.
@@ -388,12 +599,28 @@ func PullNow() (int, error) { return pull(true) }
 // what is newer here. It is the only sync there is with Manual on. It
 // reports titles in and out.
 func SyncNow(titles []store.Local, videos func(store.Local) []stremio.Video) (in, out int, err error) {
+	if !signedIn() {
+		return 0, 0, ErrSession
+	}
+	key := Current().Key
+	defer func() {
+		if err == nil && (!signedIn() || Current().Key != key) {
+			err = ErrSession // cut short: not all of it went
+		}
+	}()
+	if !pendingRead() {
+		return 0, 0, errPending
+	}
 	mu.Lock()
 	for i := range marks {
 		marks[i].at = time.Time{} // a failed try's wait is over: asked again
 	}
 	queued := len(marks)
 	mu.Unlock()
+	seenMu.Lock()
+	loadSeen()
+	before, whole := maps.Clone(seen), pulled
+	seenMu.Unlock()
 	syncing.Store(true)
 	Flush(time.Minute) // marks and deletes made since the last one
 	syncing.Store(false)
@@ -406,6 +633,11 @@ func SyncNow(titles []store.Local, videos func(store.Local) []stremio.Video) (in
 	if in, err = pull(true); err != nil {
 		return in, sent, err
 	}
-	out, err = Upload(titles, videos)
+	favs := store.LoadFavs().Items
+	for i, l := range titles {
+		// Taken off elsewhere, and so here by the pull: not to go back up.
+		titles[i].Fav = l.Fav && slices.ContainsFunc(favs, func(f store.Favourite) bool { return f.ID == l.ID && f.Season == 0 })
+	}
+	out, err = upload(titles, videos, before, whole)
 	return in, out + sent, err
 }

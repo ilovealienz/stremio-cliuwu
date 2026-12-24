@@ -130,3 +130,38 @@ func (savedWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	return rec.Result(), nil
 }
+
+// An addon on this machine is asked like any other. The Stremio app's own
+// server isn't.
+func TestLocalhostAddons(t *testing.T) {
+	var got []string
+	saved := HTTPClient.Transport
+	HTTPClient.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		got = append(got, r.URL.Host)
+		rec := httptest.NewRecorder()
+		rec.WriteString(`{"streams":[{"url":"http://x/1"}]}`)
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() { HTTPClient.Transport = saved; ClearStreams() })
+	for host, asked := range map[string]bool{
+		"localhost:3000": true, "127.0.0.1:7000": true, "[::1]:7000": true, "localhost": true,
+		"127.0.0.1:11470": false, "localhost:11470": false,
+	} {
+		ClearStreams()
+		got = nil
+		s, _ := GetStreams([]Addon{testAddon(host)}, "movie", "tt1")
+		if (len(got) == 1) != asked || (len(s) == 1) != asked {
+			t.Errorf("%s: asked %v, %d streams", host, got, len(s))
+		}
+	}
+	for in, want := range map[string]string{
+		"localhost:3000/manifest.json":               "http://localhost:3000/manifest.json",
+		"stremio://127.0.0.1:7000/abc/manifest.json": "http://127.0.0.1:7000/abc/manifest.json",
+		"https://localhost:3000/manifest.json":       "https://localhost:3000/manifest.json",
+		"localhost.example.com/manifest.json":        "https://localhost.example.com/manifest.json",
+	} {
+		if u, err := NormalizeManifestURL(in); err != nil || u != want {
+			t.Errorf("%s: %s %v", in, u, err)
+		}
+	}
+}

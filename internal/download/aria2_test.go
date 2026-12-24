@@ -3,6 +3,7 @@ package download
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -131,7 +132,7 @@ func sameBytes(t *testing.T, path string, want []byte) {
 func TestAria2DownloadsThroughRedirect(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/resolve/ep.mkv?k=a", path)
+	d.Add("ep", fs.URL+"/resolve/ep.mkv?k=a", path, Source{})
 	waitFor(t, "done", func() bool { return only(d).State == Done || only(d).State == Failed })
 	if dl := only(d); dl.State != Done {
 		t.Fatalf("state %v: %v", dl.State, dl.Err)
@@ -145,7 +146,7 @@ func TestAria2DownloadsThroughRedirect(t *testing.T) {
 func TestAria2StopAndResume(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv?k=a", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv?k=a", path, Source{})
 	dl := stopAt(t, d, 0.3)
 	if _, err := os.Stat(controlPath(path)); err != nil {
 		t.Fatal("no resume file after stopping")
@@ -173,11 +174,11 @@ func TestAria2StopAndResume(t *testing.T) {
 func TestAria2RefetchedLink(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv?k=old", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv?k=old", path, Source{})
 	stopAt(t, d, 0.3)
 
 	// The same file under a new link carries on.
-	d.Add("ep", fs.URL+"/files/ep.mkv?k=new", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv?k=new", path, Source{})
 	waitFor(t, "start", func() bool { return probed(path, "k=new") })
 	if dl := only(d); !dl.Resume {
 		t.Fatal("refetched link to the same file started over")
@@ -185,7 +186,7 @@ func TestAria2RefetchedLink(t *testing.T) {
 	stopAt(t, d, 0.6)
 
 	// Another file of the same size starts over, and comes out whole.
-	d.Add("ep", fs.URL+"/files/other.mkv?k=x", path)
+	d.Add("ep", fs.URL+"/files/other.mkv?k=x", path, Source{})
 	waitFor(t, "start", func() bool { return probed(path, "k=x") })
 	if dl := only(d); dl.Resume {
 		t.Fatal("carried on into a different file")
@@ -197,7 +198,7 @@ func TestAria2RefetchedLink(t *testing.T) {
 func TestBuiltinRestartsAria2Partial(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 	dl := stopAt(t, d, 0.3)
 
 	off := store.CfgNow()
@@ -214,7 +215,7 @@ func TestBuiltinRestartsAria2Partial(t *testing.T) {
 func TestAria2RemoveWhileActive(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 	waitFor(t, "progress", func() bool { dl := only(d); return dl.State == Active && dl.Frac() > 0.2 })
 	d.Remove(only(d).ID)
 	// The row goes at once; the worker deletes the files once aria2c stops.
@@ -231,7 +232,7 @@ func TestAria2RemoveWhileActive(t *testing.T) {
 func TestAria2ExpiredLink(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 	waitFor(t, "progress", func() bool { dl := only(d); return dl.State == Active && dl.Frac() > 0.2 })
 	fs.expired.Store(true)
 	waitFor(t, "failure", func() bool { return only(d).State == Failed })
@@ -251,7 +252,7 @@ func TestAria2WebPage(t *testing.T) {
 		w.Write([]byte("<html>link expired</html>"))
 	}))
 	defer srv.Close()
-	d.Add("ep", srv.URL+"/ep.mkv", path)
+	d.Add("ep", srv.URL+"/ep.mkv", path, Source{})
 	waitFor(t, "failure", func() bool { return only(d).State == Failed || only(d).State == Done })
 	if err := only(d).Err; err == nil || !strings.Contains(err.Error(), "web page") {
 		t.Fatalf("error %v", err)
@@ -264,7 +265,7 @@ func TestAria2WebPage(t *testing.T) {
 func TestAria2FileChangedOnServer(t *testing.T) {
 	d, path := aria2Setup(t)
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 	dl := stopAt(t, d, 0.3)
 
 	changed := make([]byte, 20<<20)
@@ -287,7 +288,7 @@ func TestAria2NoRangeServer(t *testing.T) {
 	}))
 	t.Cleanup(plain.Close)
 
-	d.Add("ep", plain.URL+"/ep.mkv", path)
+	d.Add("ep", plain.URL+"/ep.mkv", path, Source{})
 	dl := stopAt(t, d, 0.3)
 	d.Resume(dl.ID)
 	waitFor(t, "done", func() bool { return only(d).State == Done || only(d).State == Failed })
@@ -306,7 +307,7 @@ func TestAria2Names(t *testing.T) {
 		d, dir := aria2Setup(t)
 		path := filepath.Join(filepath.Dir(dir), name)
 		fs := newFileServer(t)
-		d.Add("ep", fs.URL+"/files/ep.mkv", path)
+		d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 		stopAt(t, d, 0.2)
 		if _, err := os.Stat(controlPath(path)); err != nil && aria2Fits(path) {
 			t.Errorf("%d-byte name: no resume file", len(name))
@@ -326,7 +327,7 @@ func TestAria2PathTooLong(t *testing.T) {
 	t.Cleanup(func() { aria2MaxPath = saved })
 
 	fs := newFileServer(t)
-	d.Add("ep", fs.URL+"/files/ep.mkv", path)
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
 	waitFor(t, "progress", func() bool { dl := only(d); return dl.State == Active && dl.Frac() > 0.1 })
 	if _, err := os.Stat(controlPath(path)); err == nil {
 		t.Fatal("aria2c used for a path it can't write")
@@ -349,7 +350,7 @@ func TestAria2SecretKeptPrivate(t *testing.T) {
 	t.Setenv("TEMP", tmp)
 	fs := newFileServer(t)
 	fs.expired.Store(true) // so it doesn't finish first
-	p, err := startAria2(bin, t.TempDir(), "ep.mkv", fs.URL+"/files/ep.mkv")
+	p, err := startAria2(bin, t.TempDir(), "ep.mkv", fs.URL+"/files/ep.mkv", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,5 +371,18 @@ func TestAria2SecretKeptPrivate(t *testing.T) {
 	}
 	if _, err := p.call("aria2.getVersion"); err != nil {
 		t.Errorf("RPC refused the right secret: %v", err)
+	}
+}
+
+func TestAria2HeldSidecarKeepsPartial(t *testing.T) {
+	d, path := aria2Setup(t)
+	fs := newFileServer(t)
+	os.WriteFile(partPath(path), []byte("partial"), 0644)
+	os.MkdirAll(infoPath(path), 0700) // reads fail, as when held
+	if err := d.fetch(&Download{ID: 1, URL: fs.URL + "/files/ep.mkv", Path: path}); !errors.Is(err, errHeld) {
+		t.Fatalf("fetch = %v", err)
+	}
+	if b, _ := os.ReadFile(partPath(path)); string(b) != "partial" {
+		t.Fatalf("partial now %q", b)
 	}
 }

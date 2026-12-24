@@ -194,11 +194,42 @@ func TestLibraryFileRetries(t *testing.T) {
 	useCtx(t, &appCtx{cfg: &store.Config{}})
 	s := newFileListScreen(stremio.Meta{ID: "lib1", Name: "Pack"})
 	v := FileVideo{ID: "lib1:1", Title: "ep1.mkv"}
-	v.Streams = append(v.Streams, struct {
-		URL string `json:"url"`
-	}{URL: "u"})
+	v.Streams = []stremio.Stream{{URL: "u"}}
+	v.Streams[0].BehaviorHints.ProxyHeaders = stremio.Headers{"Referer": "r"}
 	s.videos = []FileVideo{v}
+	if s.request(0).Headers["Referer"] != "r" || source(v.stream()).Headers["Referer"] != "r" {
+		t.Error("library file lost its headers")
+	}
+	if got := source(stremio.Stream{Title: "1.5 GB"}).Size; got != 3<<29 {
+		t.Errorf("size %d", got)
+	}
+	if playRequest(store.StreamTarget{}, v.stream(), 0).Headers["Referer"] != "r" {
+		t.Error("stream lost its headers")
+	}
 	if !s.request(0).Retry {
 		t.Fatal("library file not retried")
+	}
+}
+
+// Marking an episode from its stream list keeps the show in continue
+// watching, at the next episode.
+func TestWatchedFromStreamListKeepsNextUp(t *testing.T) {
+	store.ClearAllHistory()
+	r := smokeApp(t, 120, 30)
+	r.keys("s")
+	r.waitView("A Show")
+	r.keys("enter")
+	r.waitView("season 1")
+	r.keys("enter")
+	r.waitView("Episode 1 with a title")
+	r.keys("enter")
+	r.waitView("1080P")
+	r.keys("w")
+	l := store.ContinueList(5)
+	if len(l) != 1 || l[0].Entry.VideoID != "tt200:1:2" || l[0].LastLabel != "S01E01" {
+		t.Fatalf("continue watching: %+v", l)
+	}
+	if n := store.LoadHistory().Items[0].EpisodeTotal; n != 12 {
+		t.Fatalf("season of %d", n)
 	}
 }

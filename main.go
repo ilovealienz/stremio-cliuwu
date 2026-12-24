@@ -92,7 +92,7 @@ func selfUpdate() bool {
 func usage() {
 	fmt.Printf(`%s %s
 
-  a terminal stremio client — no account, just addon manifest urls
+  a terminal stremio client — your own addons, stremio account optional
 
   usage:
     %s [options] [search terms]
@@ -121,6 +121,7 @@ func usage() {
     %s
       addons.json     your addon manifest urls (mode 0600)
       favourites.json
+      account.json    your stremio sign-in (mode 0600)
     %s
       history.json    positions and watched state
       downloads.json

@@ -3,6 +3,7 @@ package store
 import (
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -33,8 +34,7 @@ func SafeName(s string) string {
 		}
 		return r
 	}, s)
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, ".") // leading/trailing dots are stripped by Windows
+	s = strings.TrimFunc(s, func(r rune) bool { return r == '.' || unicode.IsSpace(r) }) // Windows strips them at the end
 	if s == "" {
 		return "untitled"
 	}

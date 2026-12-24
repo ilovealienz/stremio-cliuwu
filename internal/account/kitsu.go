@@ -26,6 +26,9 @@ func kitsuOf(videos []stremio.Video, video string) string {
 	return ""
 }
 
+// maxKitsu is past the longest anime, for an addon's bad episode numbers.
+const maxKitsu = 20000
+
 // asKitsu is kitsu entry k's episodes as the kitsu addon lists them, one
 // season numbered from 1 with no gaps, so the watched field lines up, and a
 // map from the ids here to those.
@@ -34,7 +37,7 @@ func asKitsu(videos []stremio.Video, k string) ([]stremio.Video, map[string]stri
 	rel := map[int]string{}
 	last := 0
 	for _, v := range videos {
-		if v.KitsuID == k && v.KitsuEpisode > 0 {
+		if v.KitsuID == k && v.KitsuEpisode > 0 && v.KitsuEpisode <= maxKitsu {
 			ids[v.ID] = v.StreamID()
 			rel[v.KitsuEpisode] = v.Released
 			last = max(last, v.KitsuEpisode)

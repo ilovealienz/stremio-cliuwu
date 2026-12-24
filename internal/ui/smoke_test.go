@@ -26,7 +26,7 @@ import (
 var smokeExtraName string
 
 // smokeMedia serves the library's files, for downloads.
-var smokeMedia string
+var smokeMedia = "http://x"
 
 // smokeAddons is one addon with a film catalog, a show with two seasons,
 // metas and streams for everything.
@@ -416,8 +416,11 @@ func TestSmokeMoreScreens(t *testing.T) {
 			r.keys("D")
 			see("4.0 KB")
 			r.keys("D")
-			see("delete Show")
-			r.keys("y")
+			if roomy {
+				see("from the list") // finished: its file stays, so no question
+			} else {
+				r.keys("y") // perhaps not finished yet, so asked
+			}
 			if roomy && len(ctx.downloader.Snapshot()) != 2 {
 				t.Fatalf("delete left %d downloads", len(ctx.downloader.Snapshot()))
 			}
@@ -489,7 +492,7 @@ func TestSmokeStreamActions(t *testing.T) {
 	}))
 	defer media.Close()
 	smokeMedia = media.URL
-	t.Cleanup(func() { smokeMedia = "" })
+	t.Cleanup(func() { smokeMedia = "http://x" })
 	store.ClearAllHistory()
 
 	r := smokeApp(t, 160, 40)

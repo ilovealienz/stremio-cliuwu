@@ -12,7 +12,7 @@ func TestSubsPaths(t *testing.T) {
 	}
 	q.Hash, q.Size, q.Filename = "abc123", 1234, "Show S02E03 [1080p].mkv"
 	p := q.paths()
-	want := "/subtitles/series/tt1:2:3/videoHash=abc123&videoSize=1234&filename=Show+S02E03+%5B1080p%5D.mkv.json"
+	want := "/subtitles/series/tt1:2:3/videoHash=abc123&videoSize=1234&filename=Show%20S02E03%20%5B1080p%5D.mkv.json"
 	if len(p) != 2 || p[0] != want || p[1] != "/subtitles/series/tt1:2:3.json" {
 		t.Fatalf("with hints: %v", p)
 	}
