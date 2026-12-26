@@ -82,7 +82,7 @@ func parseField(field string, ids []string) (bits []byte, off int, ok bool) {
 	if j < 0 {
 		return nil, 0, false
 	}
-	anchor, packed := field[:j], field[i+1:]
+	anchor := field[:j]
 	n, err := strconv.Atoi(field[j+1 : i])
 	if err != nil || n < 1 {
 		return nil, 0, false
@@ -97,19 +97,30 @@ func parseField(field string, ids []string) (bits []byte, off int, ok bool) {
 	if at < 0 {
 		return nil, 0, false
 	}
-	z, err := base64.StdEncoding.DecodeString(packed)
+	bits, ok = unpack(field)
+	return bits, n - at - 1, ok
+}
+
+func unpack(field string) ([]byte, bool) {
+	z, err := base64.StdEncoding.DecodeString(field[strings.LastIndexByte(field, ':')+1:])
 	if err != nil {
-		return nil, 0, false
+		return nil, false
 	}
 	zr, err := zlib.NewReader(bytes.NewReader(z))
 	if err != nil {
-		return nil, 0, false
+		return nil, false
 	}
-	bits, err = io.ReadAll(io.LimitReader(zr, 1<<16))
-	if err != nil {
-		return nil, 0, false
+	bits, err := io.ReadAll(io.LimitReader(zr, 1<<16))
+	return bits, err == nil
+}
+
+// noTicks reports a field with every episode unticked.
+func noTicks(field string) bool {
+	if blank(field) {
+		return true
 	}
-	return bits, n - at - 1, true
+	bits, ok := unpack(field)
+	return ok && !slices.ContainsFunc(bits, func(b byte) bool { return b != 0 })
 }
 
 func encodeWatched(w []bool, ids []string) string {

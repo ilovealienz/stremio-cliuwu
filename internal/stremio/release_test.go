@@ -43,6 +43,10 @@ func TestParseReleaseName(t *testing.T) {
 		{"Show.S01E01.BASL.1080p.WEB-DL.AAC2.0.H.264-GRP", "grp 1080p - webdl - h264 aac [sign-language]"},
 		{"Show.S01E01.2160p.AIUS.WEB-DL.H.265-GRP", "grp 2160p - webdl - h265 - [upscaled]"},
 		{"Show.S01E01.2160p.UpRez.BluRay.x265-GRP", "grp 2160p - bluray - h265 - [upscaled]"},
+		// UHD and 4K name what a smaller release was made from.
+		{"Movie.2019.1080p.UHD.BluRay.DDP7.1.HDR.x265-GRP", "grp 1080p HDR bluray - h265 ddp []"},
+		{"Movie.1999.4K.Remastered.1080p.BluRay.x264-GRP", "grp 1080p - bluray - h264 - []"},
+		{"Movie.2019.UHD.BluRay.x265-GRP", "grp 2160p - bluray - h265 - []"},
 		// Reposter junk after the group (Sonarr's list).
 		{"Show.S01E01.1080p.WEB.h264-ETHEL-Obfuscated", "ethel 1080p - webdl - h264 - []"},
 		{"Show.S01E01.1080p.WEB.h264-ETHEL-postbot-xpost", "ethel 1080p - webdl - h264 - []"},

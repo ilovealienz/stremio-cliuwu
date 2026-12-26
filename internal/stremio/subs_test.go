@@ -72,6 +72,49 @@ func TestGetSubtitles(t *testing.T) {
 	}
 }
 
+// A film with a kitsu or tmdb id is asked for by its imdb id where the addon
+// has nothing under its own.
+func TestGetSubtitlesByImdbID(t *testing.T) {
+	sub := func(id string) any {
+		return map[string]any{"subtitles": []any{map[string]any{"id": id, "url": "https://s/" + id + ".srt", "lang": "eng"}}}
+	}
+	w := useWorld(t, map[string]any{
+		"meta.test/meta/movie/kitsu:176.json":               map[string]any{"meta": map[string]any{"id": "kitsu:176", "name": "Film", "imdb_id": "tt245429"}},
+		"meta.test/meta/movie/tmdb:9.json":                  map[string]any{"meta": map[string]any{"id": "tmdb:9", "name": "No imdb id"}},
+		"bare.test/subtitles/movie/tt245429.json":           sub("bare"),
+		"tt.test/subtitles/movie/tt245429/videoHash=h.json": sub("hash"),
+		"tt.test/subtitles/movie/tt245429.json":             sub("tt"),
+		"own.test/subtitles/movie/kitsu:176.json":           sub("own"),
+		"own.test/subtitles/movie/tt245429.json":            sub("twice"),
+	})
+	addons := []Addon{
+		manifestAddon("meta.test", `{"name":"Meta","types":["movie"],"resources":["meta"]}`),
+		manifestAddon("bare.test", `{"name":"Bare","types":["movie"],"resources":["subtitles"],"idPrefixes":["tt"]}`),
+		manifestAddon("tt.test", `{"name":"TT","resources":[{"name":"subtitles","types":["movie"],"idPrefixes":["tt"]}]}`),
+		manifestAddon("own.test", `{"name":"Own","resources":["subtitles"]}`),
+	}
+	ids := func(q SubsQuery) string {
+		var out []string
+		for _, s := range GetSubtitles(addons, q, "eng") {
+			out = append(out, s.ID)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := ids(SubsQuery{MediaType: "movie", VideoID: "kitsu:176", Hash: "h"}); got != "bare hash tt own" {
+		t.Errorf("kitsu film: %q", got)
+	}
+	if n := w.count("tt.test/subtitles/movie/kitsu:176.json"); n != 0 {
+		t.Errorf("asked an addon %d times for an id it doesn't take", n)
+	}
+	if got := ids(SubsQuery{MediaType: "movie", VideoID: "tmdb:9"}); got != "" {
+		t.Errorf("film with no imdb id: %q", got)
+	}
+	ids(SubsQuery{MediaType: "movie", VideoID: "tt9"})
+	if n := w.count("meta.test/meta/movie/tt9.json"); n != 0 {
+		t.Errorf("looked up a film that already has its imdb id")
+	}
+}
+
 func TestMergeSubtitles(t *testing.T) {
 	shipped := []Subtitle{{URL: "u1", Lang: "eng", Rank: 0}}
 	found := []Subtitle{{URL: "u1", Lang: "eng", Rank: 3}, {URL: "u2", Lang: "jpn", Rank: 1}, {URL: "u3", Lang: "en", Rank: 2}}

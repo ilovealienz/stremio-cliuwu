@@ -21,18 +21,18 @@ import (
 const pullEvery = 5 * time.Minute
 
 var (
-	pullMu   sync.Mutex // one pull at a time
-	lastPull time.Time
+	pullMu sync.Mutex // one pull at a time
 
-	seenMu sync.Mutex
-	seen   map[string]int64 // item id: _mtime in ms when last read or sent
-	lib    map[string]bool  // ids in the account's Library, as last known
-	passed map[string]bool  // ids in seen that no addon claimed
-	pulled bool             // seen is from a whole pull since signing in
-	unread map[string]bool  // ids sent on top of another device's change, not read yet
+	seenMu   sync.Mutex
+	lastPull time.Time
+	seen     map[string]int64 // item id: _mtime in ms when last read or sent
+	lib      map[string]bool  // ids in the account's Library, as last known
+	passed   map[string]bool  // ids in seen that no addon claimed
+	pulled   bool             // seen is from a whole pull since signing in
+	unread   map[string]bool  // ids sent on top of another device's change, not read yet
 )
 
-func seenFile() string { return filepath.Join(store.StateDir(), "account-sync.json") }
+func seenFile() string { return filepath.Join(store.ProfileState(), "account-sync.json") }
 
 type syncState struct {
 	Seen   map[string]int64 `json:"seen"`
@@ -97,15 +97,15 @@ func saveSeen() error {
 	return store.WriteAtomic(seenFile(), b, 0600)
 }
 
-// forgetSeen starts over, for a new sign-in.
-func forgetSeen() {
+// forgetSeen has it read from the file again, or start over without one.
+func forgetSeen(remove bool) {
 	seenMu.Lock()
 	seen = nil
-	os.Remove(seenFile())
-	seenMu.Unlock()
-	pullMu.Lock()
+	if remove {
+		os.Remove(seenFile())
+	}
 	lastPull = time.Time{}
-	pullMu.Unlock()
+	seenMu.Unlock()
 }
 
 // sent notes our own pushes, so the next pull doesn't read them back, unless
@@ -210,6 +210,7 @@ func Pull(force bool) (int, error) {
 	if !auto() {
 		return 0, nil
 	}
+	Identify(false)
 	return pull(force)
 }
 
@@ -223,21 +224,31 @@ func pull(force bool) (int, error) {
 	pullMu.Lock()
 	defer pullMu.Unlock()
 	t := now().Round(0) // wall time, which goes on while the computer sleeps
-	if d := t.Sub(lastPull); !force && d >= 0 && d < pullEvery {
+	key := Current().Key
+	seenMu.Lock()
+	d := t.Sub(lastPull)
+	wait := !force && d >= 0 && d < pullEvery
+	if !wait {
+		lastPull = t
+	}
+	seenMu.Unlock()
+	if wait {
 		return 0, nil
 	}
-	lastPull = t
 
-	key := Current().Key
 	rows, err := metaRows(key)
 	if err != nil {
-		return 0, pullErr(err)
+		return 0, pullErr(key, err)
+	}
+	if !holdKey(key) {
+		return 0, nil
 	}
 	seenMu.Lock()
 	loadSeen()
 	if len(rows) == 0 && len(seen) > 0 {
 		// The account never loses items: an empty list is a bad answer.
 		seenMu.Unlock()
+		swapMu.RUnlock()
 		return 0, errors.New("the account answered with an empty library")
 	}
 	if !store.Synced() {
@@ -258,6 +269,7 @@ func pull(force bool) (int, error) {
 		}
 	}
 	seenMu.Unlock()
+	swapMu.RUnlock()
 	slices.Sort(ids)
 
 	n := 0
@@ -267,10 +279,7 @@ func pull(force bool) (int, error) {
 		ids = ids[len(chunk):]
 		raws, err := getItems(key, chunk)
 		if err != nil {
-			return n, pullErr(err)
-		}
-		if Current().Key != key {
-			return n, nil // signed out meanwhile
+			return n, pullErr(key, err)
 		}
 		rs := make([]store.Remote, 0, len(raws))
 		var acc []string // the account's id for each of rs
@@ -328,6 +337,9 @@ func pull(force bool) (int, error) {
 			}
 			rs = append(rs, r)
 		}
+		if !holdKey(key) {
+			return n, nil // signed out, or on another profile, meanwhile
+		}
 		n += store.ApplyRemote(rs)
 		// After its imdb twin, which it then takes in.
 		n += store.ApplyRemote(kitsu)
@@ -335,10 +347,6 @@ func pull(force bool) (int, error) {
 		var add []store.Favourite
 		var drop []string
 		seenMu.Lock()
-		if Current().Key != key {
-			seenMu.Unlock()
-			return n, nil
-		}
 		for i, r := range rs {
 			if r.Type != "movie" && r.Type != "series" && r.Type != "other" || seen[acc[i]] != was[acc[i]] {
 				continue // sent since this was read: older than what is here
@@ -374,6 +382,7 @@ func pull(force bool) (int, error) {
 		})
 		favs, err := store.SyncFavs(add, drop)
 		if n += favs; err != nil {
+			swapMu.RUnlock()
 			return n, err
 		}
 		for i, r := range rs {
@@ -382,8 +391,13 @@ func pull(force bool) (int, error) {
 		for _, r := range kitsu {
 			store.Fold(r.ID, r.VideoID)
 		}
+		swapMu.RUnlock()
 	}
 
+	if !holdKey(key) {
+		return n, nil
+	}
+	defer swapMu.RUnlock()
 	// Saved before what was read is: a kill in between would leave these
 	// titles marked as read but not in history.
 	if err := store.SaveSynced(); err != nil {
@@ -392,9 +406,6 @@ func pull(force bool) (int, error) {
 
 	seenMu.Lock()
 	defer seenMu.Unlock()
-	if Current().Key != key {
-		return n, nil
-	}
 	for id := range seen {
 		if _, ok := rows[id]; !ok {
 			delete(seen, id)
@@ -411,9 +422,13 @@ var errNoFiles = errors.New("the addon isn't answering")
 
 // pullErr says once that the sign-in has expired. Other failures stay
 // quiet: the next pull tries again.
-func pullErr(err error) error {
-	if errors.Is(err, ErrSession) && !expired.Swap(true) {
-		report(err)
+func pullErr(key string, err error) error {
+	if errors.Is(err, ErrSession) && holdKey(key) {
+		was := expired.Swap(true)
+		swapMu.RUnlock()
+		if !was {
+			report(err)
+		}
 	}
 	return err
 }
@@ -454,6 +469,7 @@ func toRemote(raw []byte) (store.Remote, bool) {
 	} else {
 		r.Season, r.Episode, r.Known = episodeOf(h.ID, r.VideoID)
 	}
+	r.NoTicks = noTicks(r.Bits)
 	// 1 ms is core's "up next" marker, not a place to resume from, and
 	// anything shorter than minLen is an addon's status clip.
 	if (!h.Removed || h.Temp) && s.TimeOffset > 1000 && s.Duration >= minLen*1000 {

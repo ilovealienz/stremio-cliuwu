@@ -131,6 +131,13 @@ func knownImdb(id string) string {
 	return tt
 }
 
+// clearImdbs starts over for another profile's history.
+func clearImdbs() {
+	imdbMu.Lock()
+	clear(imdbs)
+	imdbMu.Unlock()
+}
+
 // Syncable reports whether a title id is one the Stremio apps can look up.
 func Syncable(id string) bool { return syncable.MatchString(id) }
 
@@ -413,6 +420,10 @@ func WipeAll() error {
 		return errPending
 	}
 	mu.Lock()
+	if Current().Key != key {
+		mu.Unlock()
+		return ErrSession
+	}
 	// Ticks still waiting would come back after it.
 	marks = slices.DeleteFunc(marks, func(m mark) bool { return m.op != opLibrary })
 	savePending()
@@ -428,8 +439,9 @@ func WipeAll() error {
 		err = wipeBatch(key, ids[:n])
 		ids = ids[n:]
 	}
-	if errors.Is(err, ErrSession) {
+	if errors.Is(err, ErrSession) && holdKey(key) {
 		expired.Store(true)
+		swapMu.RUnlock()
 	}
 	return err
 }
@@ -580,6 +592,10 @@ func step() bool {
 		p    play
 		took *play
 	)
+	if Current().Key != key {
+		mu.Unlock() // what waits now is another profile's
+		return true
+	}
 	t := now()
 	if t.Before(gather) {
 		mu.Unlock()
@@ -639,8 +655,9 @@ func step() bool {
 		err = putItem(key, out, raw)
 		noAnswer = err != nil && !answered(err)
 		for _, m := range ms {
-			if err == nil && m.op == opLibrary && Current().Key == key {
+			if err == nil && m.op == opLibrary && holdKey(key) {
 				noteLib(show, m.on)
+				swapMu.RUnlock()
 			}
 		}
 	}
@@ -662,6 +679,7 @@ func step() bool {
 	again := err != nil && !errors.Is(err, ErrSession)
 	switch {
 	case errors.Is(err, ErrSession):
+		expired.Store(true)
 		marks = slices.Insert(marks, 0, ms...)
 	case again && ms != nil:
 		if answered(err) {
@@ -729,9 +747,6 @@ func step() bool {
 	mu.Unlock()
 
 	if err != nil {
-		if errors.Is(err, ErrSession) {
-			expired.Store(true)
-		}
 		report(err)
 	}
 	return true
@@ -946,6 +961,14 @@ func (it *item) setBits(t Track, ids []string, on bool) {
 	}
 }
 
+// ticked reports an episode already watched on the account.
+func (it *item) ticked(t Track, id string) bool {
+	ids := episodeIDs(t.Videos)
+	w, ok := decodeWatched(deref(it.st.Watched), ids)
+	i := slices.Index(ids, id)
+	return ok && i >= 0 && w[i]
+}
+
 // firstUnwatched is the first aired, unwatched episode after from, as core
 // moves on after a season mark. Specials only follow specials.
 func (it *item) firstUnwatched(t Track, from string, at time.Time) string {
@@ -1100,6 +1123,14 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 	it.setBits(m.t, m.ids, m.on)
 	if !m.on && slices.Contains(m.ids, it.video()) {
 		s.FlaggedWatched, s.TimeWatched = 0, 0 // or core won't tick it when watched again
+	} else if !m.on && len(m.ids) == 1 && s.TimeOffset == 1 {
+		// Up next only because this one was ticked: this one is again, as in
+		// the history here.
+		ids := episodeIDs(m.t.Videos)
+		if i := slices.Index(ids, m.ids[0]); i >= 0 && i+1 < len(ids) && ids[i+1] == it.video() {
+			it.moveTo(m.ids[0])
+			s.TimeOffset = 1
+		}
 	}
 	if m.on {
 		// As core does: a mark moves it to the newest marked episode's air
@@ -1115,7 +1146,7 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 		}
 		if cur := it.video(); slices.Contains(m.ids, cur) {
 			next := m.t.Next
-			if len(m.ids) > 1 {
+			if len(m.ids) > 1 || it.ticked(m.t, next) {
 				next = it.firstUnwatched(m.t, cur, at)
 			}
 			s.TimeOffset = 0

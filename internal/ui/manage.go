@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -55,13 +56,28 @@ func (s *favsScreen) Footer() string {
 }
 
 func (s *favsScreen) rebuild() {
+	old := s.favs
 	s.favs = store.LoadFavs().Items
 	items := make([]Item, len(s.favs))
 	recent := store.LoadHistory().Items
 	for i, f := range s.favs {
 		items[i] = FavItem(f, recent)
 	}
-	s.list.SetItems(items)
+	setRows(&s.list, items, old, s.favs, func(f store.Favourite) string { return fmt.Sprint(f.ID, " ", f.Season) })
+}
+
+// setRows replaces a list's rows, leaving the cursor on the title it was on: a
+// sync or the next episode can add rows above it, and d removes without asking.
+func setRows[T any](l *listModel, items []Item, old, rows []T, key func(T) string) {
+	i := l.Selected()
+	l.SetItems(items)
+	if i < 0 || i >= len(old) {
+		return
+	}
+	was := key(old[i])
+	if j := slices.IndexFunc(rows, func(r T) bool { return key(r) == was }); j >= 0 {
+		l.Focus(j)
+	}
 }
 
 func (s *favsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
@@ -155,30 +171,28 @@ func (s *historyScreen) Footer() string {
 
 func (s *historyScreen) rebuild() {
 	if s.grouped {
+		old := s.shows
 		s.shows = store.HistoryShows()
 		items := make([]Item, len(s.shows))
 		for i, sh := range s.shows {
 			items[i] = ShowHistoryItem(sh)
 		}
-		s.list.SetItems(items)
+		setRows(&s.list, items, old, s.shows, func(sh store.ShowSummary) string { return sh.ID })
 		return
 	}
 
+	old := s.entries
 	s.entries = store.LoadHistory().Items
 	items := make([]Item, len(s.entries))
 	for i, e := range s.entries {
 		items[i] = HistoryItem(e)
 	}
-	s.list.SetItems(items)
+	setRows(&s.list, items, old, s.entries, func(e store.HistoryEntry) string { return e.ID + " " + e.VideoID })
 }
 
 func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	if _, ok := msg.(player.StateMsg); ok {
-		cur := s.list.Selected()
 		s.rebuild()
-		if cur >= 0 {
-			s.list.Focus(cur)
-		}
 		return s, nil
 	}
 	if k, ok := msg.(tea.KeyMsg); ok {
@@ -264,7 +278,9 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			return s, push(newPick("clear history", "clear the entire watch history?",
 				pickOption{label: "on this device", do: clear},
 				pickOption{label: "on this device and your stremio account", wait: accountWait, do: func() tea.Cmd {
+					writing.Add(1)
 					return tea.Batch(clear(), func() tea.Msg {
+						defer writing.Add(-1)
 						if err := account.WipeAll(); err != nil {
 							return toastMsg{text: "stremio: " + err.Error(), isErr: true}
 						}
@@ -327,8 +343,14 @@ func forgetEpisode(e store.HistoryEntry, addons []stremio.Addon) {
 	if e.VideoID == "" {
 		return
 	}
+	key := account.Current().Key
+	writing.Add(1)
 	go func() {
+		defer writing.Add(-1)
 		sm := stremio.GetSeriesMeta(addons, stremio.Meta{ID: e.ID, Type: e.Type, Name: e.Name, Source: e.Source, Year: e.Year, Base: e.Base})
+		if account.Current().Key != key {
+			return // signed out meanwhile
+		}
 		account.Forget(account.Track{ShowID: e.ID, VideoID: e.VideoID, Name: e.Name, Type: e.Type, Videos: sm.Videos}, []string{e.VideoID})
 	}()
 }
@@ -641,7 +663,7 @@ func accountBadge() string {
 	case account.Expired():
 		return bad("expired")
 	default:
-		return good(sess.Email)
+		return good(sess.Label())
 	}
 }
 
@@ -719,12 +741,23 @@ func (s *settingsScreen) rebuild() {
 		}
 		s.rows = append(s.rows,
 			settingRow{label: "account", sub: "what you play here shows on stremio", badge: accountBadge(),
-				act: func() tea.Cmd { return nil }},
+				act: func() tea.Cmd { return nil }})
+		if sess := account.Current(); sess.Profile != "" {
+			s.rows = append(s.rows,
+				settingRow{label: "switch profile", sub: "each has its own history and favourites",
+					act: func() tea.Cmd { return push(newProfilesScreen(account.Current(), false)) }},
+				settingRow{label: "ask who's watching", sub: "at every start, or open the last profile",
+					badge: onOff(c.AskProfile), act: func() tea.Cmd {
+						ctx.cfg.AskProfile = !ctx.cfg.AskProfile
+						return s.save()
+					}})
+		}
+		s.rows = append(s.rows,
 			settingRow{label: "sync now", sub: "send what changed here and fetch what changed there", badge: sync,
 				act: func() tea.Cmd { cmd := startSync(); s.rebuild(); return cmd }},
-			settingRow{label: "sign out", sub: "of " + account.Current().Email + " on this device",
+			settingRow{label: "sign out", sub: "of " + account.Current().Label() + " on this device",
 				act: func() tea.Cmd {
-					return push(newDestructive("sign out", "sign out of "+account.Current().Email+"?", "sign out", signOut))
+					return push(newDestructive("sign out", "sign out of "+account.Current().Label()+"?", "sign out", signOut))
 				}})
 	}
 	s.rows = append(s.rows, []settingRow{

@@ -750,3 +750,18 @@ func TestShowsWithNothingReadYet(t *testing.T) {
 		t.Errorf("ticked there: %v %v", ok, ticked)
 	}
 }
+
+// An episode deleted here doesn't bring its show back empty.
+func TestDeletedEpisodeLeavesNoEmptyShow(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	r := Remote{ID: "tt3", Type: "series", At: now - 5, LastWatched: now - 5, VideoID: "tt3:2:1",
+		Season: 2, Episode: 1, Known: true, Pos: 50, Dur: 1000, Played: true}
+	ApplyRemote([]Remote{r})
+	ClearHistoryEntry(HistoryEntry{ID: "tt3", Season: 2, Episode: 1})
+	r.At, r.Pos, r.Dur = now, 0, 0
+	ApplyRemote([]Remote{r})
+	if Has("tt3") {
+		t.Error("the show is back with nothing in it")
+	}
+}

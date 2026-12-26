@@ -61,7 +61,7 @@ func (q *savedQueue) addList(vs []stremio.Video) int {
 
 func slim(v stremio.Video) savedVideo { return savedVideo{v.ID, v.Season, v.Episode, v.Released} }
 
-func pendingFile() string { return filepath.Join(store.StateDir(), "account-pending.json") }
+func pendingFile() string { return filepath.Join(store.ProfileState(), "account-pending.json") }
 
 // savePending writes the marks waiting, or removes the file when none are.
 // Callers hold mu.
@@ -89,12 +89,17 @@ func savePending() {
 
 // loadPending puts back marks saved before a restart, ahead of new ones.
 func loadPending() {
+	mu.Lock()
+	defer mu.Unlock()
+	readMarks()
+}
+
+// readMarks is loadPending for callers that hold mu.
+func readMarks() {
 	_, err := store.ReadHeld(pendingFile())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		store.Quarantine(pendingFile()) // one held can't be moved either
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	unreadMarks = true
 	if !takePending() {
 		time.AfterFunc(readAgain, retryPending)
@@ -188,7 +193,12 @@ func addPending(b []byte) {
 // file stays, for signing in to the same one again.
 func dropPending() {
 	mu.Lock()
-	marks, plays = nil, nil
+	defer mu.Unlock()
+	dropMarks()
+}
+
+// dropMarks is dropPending for callers that hold mu.
+func dropMarks() {
+	marks, plays, flying = nil, nil, nil
 	unreadMarks = false
-	mu.Unlock()
 }

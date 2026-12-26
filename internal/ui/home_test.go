@@ -103,3 +103,23 @@ func TestPanelSummarySurvivesAnotherScreen(t *testing.T) {
 		t.Fatal("asked again with the answer in")
 	}
 }
+
+// The continue row turning up after a sync leaves the cursor on your row.
+func TestMenuCursorStaysWhenResumeAppears(t *testing.T) {
+	smokeApp(t, 100, 40)
+	store.ClearAllHistory()
+	s := newMenuScreen()
+	s.SetSize(100, 40)
+	s.Update(key("down"))
+	was := s.entries[s.list.Selected()].key
+	store.AddHistory(store.HistoryEntry{ID: "tt8101", Type: "movie", Name: "A", VideoID: "tt8101"}, 100)
+	store.UpdatePosition("tt8101", 1000, 6000)
+	store.InvalidateInProgress()
+	s.rebuild()
+	if s.resume == nil {
+		t.Fatal("no continue row")
+	}
+	if now := s.entries[s.list.Selected()].key; now != was {
+		t.Fatalf("moved from %q to %q", was, now)
+	}
+}

@@ -4,6 +4,7 @@ package account
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -134,8 +135,25 @@ func ReadLink(code string) (string, error) {
 }
 
 type user struct {
-	ID    string `json:"_id"`
-	Email string `json:"email"`
+	ID     string `json:"_id"`
+	Parent string `json:"parent_id"` // the main profile's user, for the others
+	Email  string `json:"email"`
+	Prefs  struct {
+		Profiles map[string]struct {
+			Name   string `json:"name"`
+			HasPIN bool   `json:"hasPin"`
+			Locked bool   `json:"locked"`
+		} `json:"userProfiles"`
+	} `json:"premiumPrefs"`
+}
+
+// session is the user signed in with key. A profile is a user of its own.
+func (u user) session(key string) Session {
+	s := Session{Key: key, ID: u.ID, Parent: u.Parent, Email: stremio.CleanLine(u.Email)}
+	if len(u.Prefs.Profiles) > 1 {
+		s.Profile = stremio.CleanLine(u.Prefs.Profiles[u.ID].Name)
+	}
+	return s
 }
 
 // Login signs in with email and password. The password isn't kept.
@@ -151,29 +169,32 @@ func Login(email, password string) (Session, error) {
 	if res.AuthKey == "" {
 		return Session{}, errors.New("stremio: no key in the answer")
 	}
-	if res.User.Email != "" {
-		email = res.User.Email
-	}
-	return Session{Key: res.AuthKey, Email: email}, nil
+	s := res.User.session(res.AuthKey)
+	s.Email = cmp.Or(s.Email, email)
+	return s, nil
 }
 
-// Email looks up the account a key belongs to.
-func Email(key string) (string, error) {
-	var raw json.RawMessage
-	if err := post("getUser", map[string]any{"type": "GetUser", "authKey": key}, &raw); err != nil {
-		return "", err
+// Who looks up the user a key belongs to.
+func Who(key string) (Session, error) {
+	u, err := getUser(key)
+	if err != nil {
+		return Session{}, err
 	}
+	return u.session(key), nil
+}
+
+func getUser(key string) (user, error) {
 	var u struct {
 		user
 		User user `json:"user"`
 	}
-	if err := json.Unmarshal(raw, &u); err != nil {
-		return "", err
+	if err := post("getUser", map[string]any{"type": "GetUser", "authKey": key}, &u); err != nil {
+		return user{}, err
 	}
-	if u.Email == "" {
-		return u.User.Email, nil
+	if u.ID == "" {
+		u.user = u.User
 	}
-	return u.Email, nil
+	return u.user, nil
 }
 
 func logout(key string) error {
@@ -239,8 +260,9 @@ func putItems(key string, items, was []json.RawMessage) error {
 	err := post("datastorePut", map[string]any{
 		"authKey": key, "collection": "libraryItem", "changes": items,
 	}, nil)
-	if err == nil {
+	if err == nil && holdKey(key) {
 		sent(items, was)
+		swapMu.RUnlock()
 	}
 	return err
 }

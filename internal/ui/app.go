@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -310,7 +311,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(a.refreshTop(), toast(fmt.Sprintf("synced · %d in, %d out", m.in, m.out)))
 
 	case uploadAskMsg:
-		return a, tea.Batch(a.refreshTop(), askUpload(m.titles))
+		return a, tea.Batch(a.refreshTop(), askUpload(m.titles, m.key))
 
 	case replaceMsg:
 		m.s.SetSize(a.w, a.bodyHeight())
@@ -347,6 +348,31 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return a, nil
+
+	case profilesMsg, profileOpenedMsg:
+		for i, sc := range a.stack {
+			if ps, ok := sc.(*profilesScreen); ok {
+				next, cmd := ps.Update(msg)
+				a.stack[i] = next
+				return a, cmd
+			}
+		}
+		if m, ok := msg.(profileOpenedMsg); ok && m.err == nil {
+			account.EndProfile(m.s) // left before it opened
+		}
+		return a, nil
+
+	case signedInAsMsg:
+		// Help or a prompt can be on top of the screens that are done.
+		a.stack = slices.DeleteFunc(a.stack, func(sc screen) bool {
+			switch sc.(type) {
+			case *profilesScreen, *accountScreen:
+				return true
+			}
+			return false
+		})
+		a.resize()
+		return a, tea.Batch(a.refreshTop(), toast(m.text), syncProfile(m.first))
 
 	case themeChangedMsg:
 		for _, sc := range a.stack {

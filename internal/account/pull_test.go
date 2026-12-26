@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -526,7 +527,7 @@ func TestAccountsKeptApart(t *testing.T) {
 	store.AddHistory(store.HistoryEntry{ID: mine, Type: "movie", Name: "Mine", VideoID: mine}, 100)
 	store.AddHistory(store.HistoryEntry{ID: old, Type: "movie", Name: "Old", VideoID: old}, 100)
 
-	a := Session{Key: "ka", Email: "A@x"}
+	a := Session{Key: "ka", ID: "ua", Email: "A@x"}
 	SignIn(a)
 	t.Cleanup(func() { store.SetOwner("") })
 	// Watched here signed out, then played with A: still not A's alone.
@@ -547,13 +548,13 @@ func TestAccountsKeptApart(t *testing.T) {
 
 	both := fromA + "0" // A's, then played signed out too
 	store.AddHistory(store.HistoryEntry{ID: both, Type: "movie", Name: "Both", VideoID: both}, 100)
-	SignOut()
+	SignOut(false)
 	store.AddHistory(store.HistoryEntry{ID: mine, Type: "movie", Name: "Mine", VideoID: mine}, 100)
 	if acc, _ := localAcc(mine); acc != "" {
 		t.Errorf("played signed out, tagged %q", acc)
 	}
 	store.AddHistory(store.HistoryEntry{ID: both, Type: "movie", Name: "Both", VideoID: both}, 200)
-	b := Session{Key: "kb", Email: "b@x"}
+	b := Session{Key: "kb", ID: "ub", Email: "b@x"}
 	SignIn(b)
 	f.mu.Lock()
 	delete(f.items, fromA)
@@ -914,4 +915,36 @@ func TestNextUpReachesOtherDevice(t *testing.T) {
 		}
 	}
 	t.Error("the next episode isn't in continue watching")
+}
+
+// A show whose episodes were all unticked there isn't listed as ticked, and
+// ticks read earlier but not opened yet go too.
+func TestPullShowWithNothingTicked(t *testing.T) {
+	f := setup(t)
+	runs++
+	id := fmt.Sprintf("tt89%d", runs)
+	vs := []stremio.Video{{ID: id + ":1:1", Season: 1, Episode: 1}, {ID: id + ":1:2", Season: 1, Episode: 2}}
+	at := time.Now().Add(time.Hour).Truncate(time.Second)
+	listed := func() bool {
+		return slices.ContainsFunc(store.HistoryShows(), func(s store.ShowSummary) bool { return s.ID == id })
+	}
+	pull := func(ticked bool) {
+		at = at.Add(time.Minute)
+		f.items[id] = accItem(id, "series", iso(at), `{"watched":"`+encodeWatched([]bool{ticked, false}, episodeIDs(vs))+`","timesWatched":2}`)
+		if _, err := Pull(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pull(false)
+	if listed() {
+		t.Error("listed with nothing ticked")
+	}
+	pull(true)
+	if !listed() {
+		t.Error("a ticked one isn't listed")
+	}
+	pull(false)
+	if listed() || store.RemoteBits(id) != nil {
+		t.Error("old ticks kept after they were taken off")
+	}
 }

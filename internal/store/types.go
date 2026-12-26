@@ -76,6 +76,9 @@ type Config struct {
 	// Off: nothing goes to or comes from the account until "sync now".
 	AccountManual bool `json:"account_manual,omitempty"`
 
+	// Ask which of the account's profiles to use at every start.
+	AskProfile bool `json:"ask_profile,omitempty"`
+
 	// An anime opened from the anime catalog and by its imdb id are two
 	// titles here, not one.
 	AnimeApart bool `json:"anime_apart,omitempty"`

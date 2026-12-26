@@ -35,7 +35,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 	}
 	rows, err := metaRows(key)
 	if err != nil {
-		return 0, pullErr(err)
+		return 0, pullErr(key, err)
 	}
 	var parts, todo []part
 	for _, l := range titles {
@@ -71,7 +71,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 		}
 		raws, err := getItems(key, ids)
 		if err != nil {
-			return n, pullErr(err)
+			return n, pullErr(key, err)
 		}
 		have := map[string][]byte{}
 		for _, raw := range raws {
@@ -114,7 +114,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 			out = append(out, b)
 		}
 		if err := putItems(key, out, raws); err != nil {
-			return n, pullErr(err)
+			return n, pullErr(key, err)
 		}
 		n += len(out)
 	}

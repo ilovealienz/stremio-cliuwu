@@ -29,9 +29,16 @@ func StripInvis(s string) string {
 }
 
 func ExtractRes(s string) string {
-	m := ResRe.FindString(s)
-	if m == "" {
+	all := ResRe.FindAllString(s, -1)
+	if len(all) == 0 {
 		return ""
+	}
+	m := all[0]
+	for _, r := range all {
+		if strings.HasSuffix(strings.ToUpper(r), "P") {
+			m = r // "4K Remastered 1080p" is a 1080p
+			break
+		}
 	}
 	switch strings.ToUpper(m) {
 	case "2160P":

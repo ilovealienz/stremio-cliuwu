@@ -181,6 +181,10 @@ func section(name string) menuEntry { return menuEntry{head: name} }
 func spacer() menuEntry { return menuEntry{head: " "} }
 
 func (s *menuScreen) rebuild() {
+	old := s.entries
+	if !s.moved {
+		old = nil // the cursor stays on the first row, whatever that becomes
+	}
 	s.entries = nil
 	s.resume = store.ContinueTarget()
 
@@ -307,7 +311,7 @@ func (s *menuScreen) rebuild() {
 			Badge: e.badge,
 		}
 	}
-	s.list.SetItems(items)
+	setRows(&s.list, items, old, s.entries, func(e menuEntry) string { return e.key })
 	s.panel.Refresh()
 }
 
@@ -347,19 +351,11 @@ func (s *menuScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, nil
 
 	case download.TickMsg:
-		cur := s.list.Selected()
 		s.rebuild()
-		if cur >= 0 {
-			s.list.Focus(cur)
-		}
 		return s, nil
 
 	case player.StateMsg:
-		cur := s.list.Selected()
 		s.rebuild()
-		if cur >= 0 {
-			s.list.Focus(cur)
-		}
 		return s, s.fetchTargetInfo()
 
 	case tea.KeyMsg:
@@ -375,11 +371,7 @@ func (s *menuScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		if m.String() == "i" {
 			s.panel.Toggle()
 			s.layout()
-			cur := s.list.Selected()
 			s.rebuild() // the resume row fits itself to the new width
-			if cur >= 0 {
-				s.list.Focus(cur)
-			}
 			return s, s.fetchTargetInfo()
 		}
 		if cmd := s.accel(m.String()); cmd != nil {

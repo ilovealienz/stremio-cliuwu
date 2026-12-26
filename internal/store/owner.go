@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"slices"
 	"sync/atomic"
 )
@@ -10,6 +11,67 @@ var owner atomic.Pointer[string]
 
 // SetOwner tags titles and favourites changed from now on with an account.
 func SetOwner(tag string) { owner.Store(&tag) }
+
+// Open moves to a profile's history and favourites, tagging what changes in
+// them from now on. What isn't saved yet is saved first, and if it can't be,
+// nothing changes.
+func Open(dir, tag string) error {
+	favMu.Lock()
+	defer favMu.Unlock()
+	hist.writeMu.Lock()
+	defer hist.writeMu.Unlock()
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	if p := profile.Load(); p != nil && *p != dir || p == nil && dir != "" {
+		if hist.dirty && hist.loaded {
+			b, err := json.Marshal(hist.data)
+			if err == nil {
+				err = WriteAtomic(histFile(), b, 0600)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		profile.Store(&dir)
+		hist.data, hist.byVideo = historyFile{}, nil
+		hist.loaded, hist.dirty = false, false
+		InvalidateInProgress()
+	}
+	SetOwner(tag)
+	return nil
+}
+
+// Retag moves what is tagged old, the owner included, to new.
+func Retag(old, new string) error {
+	favMu.Lock()
+	defer favMu.Unlock()
+	hist.mu.Lock()
+	hist.load()
+	for _, sh := range hist.data.Shows {
+		if sh.Acc == old {
+			sh.Acc = new
+			hist.touch()
+		}
+	}
+	fl := LoadFavs()
+	n := 0
+	for i := range fl.Items {
+		if fl.Items[i].Acc == old {
+			fl.Items[i].Acc = new
+			n++
+		}
+	}
+	if curOwner() == old {
+		SetOwner(new)
+	}
+	hist.mu.Unlock()
+	if n > 0 {
+		if err := saveFavs(fl); err != nil {
+			return err
+		}
+	}
+	return hist.Flush()
+}
 
 // mixed tags a title with history from more than one account, or from one
 // and from signed out: it belongs to none, so no sign-out removes it.

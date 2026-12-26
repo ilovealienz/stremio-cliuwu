@@ -41,6 +41,9 @@ func startupCmd(o Options) tea.Cmd {
 	case o.Kind != "":
 		return browseKind(o.Kind, label[o.Kind])
 	}
+	if sess := account.Current(); ctx.cfg.AskProfile && sess.Profile != "" {
+		return push(newProfilesScreen(sess, false))
+	}
 	return nil
 }
 
@@ -131,11 +134,11 @@ func Run(opts Options) {
 	// rescans when the index and the disk have drifted apart.
 	downloader.Load()
 
+	account.Load() // first: it says whose history
 	store.WarmHistory()
 	if !firstRun { // which a damaged addons.json also looks like
 		go store.ForgetRemoved(refs)
 	}
-	account.Load()
 	account.SetManual(cfg.AccountManual)
 	store.AnimeApart.Store(cfg.AnimeApart)
 	account.Kitsu.Store(cfg.AccountKitsu)

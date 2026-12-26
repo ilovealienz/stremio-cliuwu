@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,9 +50,23 @@ func CfgFile() string { return filepath.Join(ConfigDir(), "config.json") }
 
 func AddonsFile() string { return filepath.Join(DataDir(), "addons.json") }
 
-func favsFile() string { return filepath.Join(DataDir(), "favourites.json") }
+// profile is the folder of the open Stremio profile's files, "" for the
+// main one's, which are where they were before there were profiles.
+var profile atomic.Pointer[string]
 
-func histFile() string { return filepath.Join(StateDir(), "history.json") }
+func profileDir(base string) string {
+	if p := profile.Load(); p != nil && *p != "" {
+		return filepath.Join(base, "profiles", *p)
+	}
+	return base
+}
+
+// ProfileState is StateDir for what each profile has its own of.
+func ProfileState() string { return profileDir(StateDir()) }
+
+func favsFile() string { return filepath.Join(profileDir(DataDir()), "favourites.json") }
+
+func histFile() string { return filepath.Join(ProfileState(), "history.json") }
 
 func DownloadsFile() string { return filepath.Join(StateDir(), "downloads.json") }
 

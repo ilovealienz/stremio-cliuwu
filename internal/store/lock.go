@@ -33,7 +33,12 @@ func LockInstance() error {
 // removeTemps clears up after saves cut short by a kill. The files can hold
 // addon urls and the account key.
 func removeTemps() {
-	for _, dir := range []string{ConfigDir(), DataDir(), StateDir()} {
+	dirs := []string{ConfigDir(), DataDir(), StateDir()}
+	for _, base := range []string{DataDir(), StateDir()} {
+		more, _ := filepath.Glob(filepath.Join(base, "profiles", "*"))
+		dirs = append(dirs, more...)
+	}
+	for _, dir := range dirs {
 		left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
 		for _, f := range left {
 			os.Remove(f)

@@ -33,7 +33,7 @@ func TestQueueOutlivesSignOut(t *testing.T) {
 	marks = []mark{{t: Track{ShowID: "tt880", VideoID: "tt880", Name: "F", Type: "movie"}, on: true, isAll: true}}
 	savePending()
 	mu.Unlock()
-	SignOut()
+	SignOut(false)
 	if Waiting() != 0 {
 		t.Fatal("marks left for whoever signs in next")
 	}
@@ -45,7 +45,7 @@ func TestQueueOutlivesSignOut(t *testing.T) {
 		t.Error("a mark that waited for the sign-in was dropped by signing out")
 	}
 
-	SignOut()
+	SignOut(false)
 	mu.Lock()
 	marks = nil
 	mu.Unlock()
@@ -53,14 +53,14 @@ func TestQueueOutlivesSignOut(t *testing.T) {
 	f.fail(500)
 	Mark(Track{ShowID: "tt881", VideoID: "tt881", Name: "F", Type: "movie"}, nil, true)
 	Flush(2 * time.Second)
-	SignOut()
+	SignOut(false)
 	f.fail(0)
 	SignIn(Session{Key: "k2", Email: "other@b.c", Linked: true})
 	Flush(2 * time.Second)
 	if Waiting() != 0 || f.putCount() != 1 {
 		t.Error("another account got the mark")
 	}
-	SignOut()
+	SignOut(false)
 }
 
 func TestUploadWithoutEpisodesWaits(t *testing.T) {

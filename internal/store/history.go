@@ -829,7 +829,8 @@ func ContinueTarget() *ContinueItem {
 	defer hist.mu.Unlock()
 	hist.load()
 
-	if inProgressValid.Load() {
+	// Not kept while waiting for an episode: it can air with nothing else changing.
+	if inProgressValid.Load() && (inProgressCache == nil || inProgressCache.Airing == "") {
 		return inProgressCache
 	}
 	items := hist.recentEntries().Items

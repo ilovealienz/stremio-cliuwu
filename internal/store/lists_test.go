@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"stremio-cliuwu/internal/stremio"
 )
@@ -290,5 +291,27 @@ func TestRemovedAddonLeavesNoKey(t *testing.T) {
 	}
 	if n := len(LoadHistory().Items); n != 2 {
 		t.Errorf("%d history rows left", n)
+	}
+}
+
+// An app left open offers the next episode once it airs.
+func TestContinueAirsWhileOpen(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	AddHistory(HistoryEntry{
+		Name: "Show", ID: "tt9", Type: "series", Season: 1, Episode: 5, VideoID: "tt9:1:5",
+		NextVideoID: "tt9:1:6", NextSeason: 1, NextEpisode: 6,
+		NextReleased: time.Now().Add(300 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+	}, 300)
+	UpdatePosition("tt9:1:5", 1440, 1440)
+	InvalidateInProgress()
+	if c := ContinueTarget(); c == nil || c.Airing == "" {
+		t.Fatalf("before it airs: %+v", c)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if c := ContinueTarget(); c == nil || c.Airing != "" {
+		t.Fatalf("after it aired: %+v", c)
 	}
 }

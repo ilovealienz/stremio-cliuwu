@@ -70,12 +70,13 @@ var rx struct {
 func loadRx() {
 	rx.once.Do(func() {
 		rx.resolution = tags(
-			`2160p|4k|uhd|(?:3840|4096)x2160`, "2160p",
+			`2160p|(?:3840|4096)x2160`, "2160p",
 			`1440p`, "1440p",
 			`(?:bd|hd)?1080[pi]|(?:1920|1440)x1080`, "1080p",
 			`(?:bd|hd)?720p|1280x720`, "720p",
 			`576p`, "576p",
 			`480p`, "480p",
+			`4k|uhd`, "2160p", // last: a 1080p can be cut from a UHD disc or 4K remaster
 		)
 		rx.source = tags(
 			`(?:bd|uhd)?`+sep+`?remux`, "remux",

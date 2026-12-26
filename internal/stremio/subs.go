@@ -144,7 +144,25 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 		mediaType = "movie"
 	}
 
+	// A film listed under a kitsu or tmdb id has an imdb one too, which is
+	// all that most subtitle addons know. Looked up when one needs it.
+	imdb := func() string { return "" }
 	usable := SubtitleAddons(addons, mediaType, videoID)
+	if mediaType == "movie" && !strings.HasPrefix(videoID, "tt") {
+		imdb = sync.OnceValue(func() string {
+			d, _ := FetchMetaDetail(addons, mediaType, videoID, "", false)
+			if !strings.HasPrefix(d.ImdbID, "tt") {
+				return ""
+			}
+			return d.ImdbID
+		})
+		usable = nil
+		for _, a := range addons {
+			if a.Err == nil && (a.SupportsResource("subtitles", mediaType, videoID) || a.SupportsResource("subtitles", mediaType, "tt")) {
+				usable = append(usable, a)
+			}
+		}
+	}
 	results := make([][]Subtitle, len(usable))
 
 	var wg sync.WaitGroup
@@ -156,14 +174,27 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 			base := addonBase(a)
 
 			var found []Subtitle
-			for _, p := range q.paths() {
-				var resp struct {
-					Subtitles []Subtitle `json:"subtitles"`
+			ask := func(q SubsQuery) {
+				if !a.SupportsResource("subtitles", mediaType, q.VideoID) {
+					return
 				}
-				if GetJSON(Resource(base, p), &resp) != nil {
-					continue
+				for _, p := range q.paths() {
+					var resp struct {
+						Subtitles []Subtitle `json:"subtitles"`
+					}
+					if GetJSON(Resource(base, p), &resp) != nil {
+						continue
+					}
+					found = append(found, resp.Subtitles...)
 				}
-				found = append(found, resp.Subtitles...)
+			}
+			ask(q)
+			if len(found) == 0 {
+				if id := imdb(); id != "" {
+					byImdb := q
+					byImdb.VideoID = id
+					ask(byImdb)
+				}
 			}
 
 			for j := range found {

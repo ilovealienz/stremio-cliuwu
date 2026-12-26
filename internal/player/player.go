@@ -101,6 +101,22 @@ func record(req *PlayRequest, st State, final bool) {
 	account.Progress(req.track, st.Pos, st.Duration, final)
 }
 
+// record saves progress for req until its last one. mpv stays open after a
+// file, and what was saved can be changed by hand or elsewhere meanwhile.
+func (p *Player) record(req *PlayRequest, st State, final bool) {
+	p.recMu.Lock()
+	defer p.recMu.Unlock()
+	p.mu.Lock()
+	over := req != nil && p.over == req
+	if final {
+		p.over = req
+	}
+	p.mu.Unlock()
+	if !over {
+		record(req, st, final)
+	}
+}
+
 // How far before the end to look ahead is worked out from the runtime — see
 // store.PrefetchLead. A flat fraction fired 37 minutes early on a long film.
 
@@ -183,6 +199,9 @@ type Player struct {
 	wmu sync.Mutex // serialises writes to conn
 
 	playMu sync.Mutex // one play or stop at a time, so two can't each start an mpv
+
+	recMu sync.Mutex   // one save at a time, so a late one can't follow the last
+	over  *PlayRequest // the request whose last position is saved
 
 	queued     *PlayRequest // plays automatically when the current file ends
 	noAuto     bool         // up next was cleared by hand; autoplay leaves it empty
@@ -569,7 +588,7 @@ func (p *Player) gone(c net.Conn) {
 	p.queued = nil
 	p.mu.Unlock()
 
-	record(now, st, true)
+	p.record(now, st, true)
 	p.emit(StateMsg{})
 }
 
@@ -775,7 +794,8 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 		}
 	}
 
-	p.state.ErrorClip = isErrorClip(p.now, p.state.Duration)
+	over := p.now != nil && p.over == p.now
+	p.state.ErrorClip = !over && isErrorClip(p.now, p.state.Duration)
 	var again *PlayRequest
 	if p.state.ErrorClip && !p.replacing {
 		if again = p.takeRetry(); again == nil {
@@ -792,14 +812,14 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 	now := p.now
 
 	// Throttle history writes to once a second.
-	save := now != nil && st.Duration > 0 && st.Pos > 0 && time.Since(p.lastSave) >= time.Second
+	save := now != nil && !over && st.Duration > 0 && st.Pos > 0 && time.Since(p.lastSave) >= time.Second
 	if save {
 		p.lastSave = time.Now()
 	}
 
 	// Look ahead once we're far enough in.
 	prefetch := false
-	if now != nil && !p.prefetched && (p.cfg.AutoNext || p.cfg.Autoplay) &&
+	if now != nil && !over && !p.prefetched && (p.cfg.AutoNext || p.cfg.Autoplay) &&
 		hasNext(now.Queue, p.cfg) && st.Duration > 0 && !st.ErrorClip &&
 		st.Duration-st.Pos <= store.PrefetchLead(st.Duration) {
 		p.prefetched = true
@@ -824,7 +844,7 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 	}
 	p.sendKindCommand(kindCmd)
 	if save {
-		go record(now, st, false)
+		go p.record(now, st, false)
 	}
 	if paused && now != nil {
 		account.Paused(now.track)
@@ -916,9 +936,13 @@ func (p *Player) onFileLoaded() {
 	addHist := p.takeHistory()
 	histMax := p.cfg.HistoryMax
 	now := p.now
+	over := now != nil && p.over == now
 	st := p.state
 	p.mu.Unlock()
 
+	if over {
+		p.sendAsync(func() { p.replayed(now) })
+	}
 	if again != nil {
 		p.retry(*again)
 		return
@@ -947,6 +971,19 @@ func (p *Player) onFileLoaded() {
 	p.emit(StateMsg{State: st})
 }
 
+// replayed saves req again if it's what mpv started over by itself.
+func (p *Player) replayed(req *PlayRequest) {
+	m, err := p.command("get_property", "path")
+	if err != nil || m["data"] != req.URL {
+		return
+	}
+	p.mu.Lock()
+	if p.over == req {
+		p.over = nil
+	}
+	p.mu.Unlock()
+}
+
 func (p *Player) onEndFile(reason string) {
 	p.mu.Lock()
 	// A `loadfile ... replace` makes mpv emit end-file/stop for the outgoing
@@ -968,9 +1005,10 @@ func (p *Player) onEndFile(reason string) {
 	// A seek to the end from the ending (a skip-outro key) ends the file
 	// before the once-a-second position read catches up.
 	skipped := time.Since(p.seekedAt) < 2*time.Second && st.Pos >= 0.75*st.Duration
+	over := p.over == now
 	p.mu.Unlock()
 
-	if now == nil {
+	if now == nil || over { // or a file you opened in mpv yourself
 		return
 	}
 	// Ended by itself or closed by you, a status clip goes no further.
@@ -988,14 +1026,19 @@ func (p *Player) onEndFile(reason string) {
 	case "eof":
 		// mpv also reports a dropped connection as the end of the file.
 		if st.Duration <= 0 || !skipped && !store.IsWatchedAt(st.Pos, st.Duration) {
-			record(now, st, true)
+			p.record(now, st, true)
 			p.endEarly(*now, st.Pos)
 			return
 		}
 
 		// Watched in full — pin it at 100% so history is unambiguous.
+		p.recMu.Lock()
+		p.mu.Lock()
+		p.over = now
+		p.mu.Unlock()
 		store.UpdatePosition(now.VideoID, st.Duration, st.Duration)
 		account.Finished(now.track, st.Duration)
+		p.recMu.Unlock()
 
 		// The last polled position can be well short of the end after a skip,
 		// and closing mpv saves it again.
@@ -1052,8 +1095,9 @@ func (p *Player) onEndFile(reason string) {
 		p.emit(ErrMsg{Err: errors.New("mpv couldn't play that stream — R to refetch, or pick another")})
 		p.emit(StateMsg{State: p.State()})
 		return
+	case "redirect": // a playlist: its file comes next
 	default:
-		record(now, st, true)
+		p.record(now, st, true)
 	}
 
 	p.mu.Lock()
@@ -1157,7 +1201,7 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 	st := p.state
 	p.mu.Unlock()
 
-	record(prev, prevSt, true)
+	p.record(prev, prevSt, true)
 
 	// Set before the load so mpv has it for the first frame. It is a global
 	// property rather than a per-file one, so it survives the loadfile.
@@ -1215,7 +1259,7 @@ func (p *Player) Stop() tea.Cmd {
 		p.state = State{Alive: st.Alive}
 		p.mu.Unlock()
 
-		record(now, st, true)
+		p.record(now, st, true)
 		p.command("quit")
 		// A stream picked before mpv has gone would load into the one closing.
 		for end := time.Now().Add(3 * time.Second); c != nil && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
@@ -1241,5 +1285,5 @@ func (p *Player) Shutdown() {
 	p.mu.Lock()
 	now, st := p.now, p.state
 	p.mu.Unlock()
-	record(now, st, true)
+	p.record(now, st, true)
 }

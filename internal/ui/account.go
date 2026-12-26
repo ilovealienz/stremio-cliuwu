@@ -112,7 +112,7 @@ func (s *accountScreen) finish(sess account.Session, err error) tea.Cmd {
 		s.err = err.Error()
 		return nil
 	}
-	return tea.Sequence(pop(), toast("signed in as "+sess.Email), firstSync())
+	return tea.Sequence(pop(), toast("signed in as "+sess.Label()), firstSync())
 }
 
 func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
@@ -158,16 +158,21 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		s.link = nil
 		key := m.key
 		return s, tea.Batch(s.busy.start("signing in…"), func() tea.Msg {
-			email, err := account.Email(key)
-			if err != nil || email == "" {
-				email = "your account" // the key works either way; don't make them approve again
+			sess, err := account.Who(key)
+			if err != nil {
+				sess.Key = key // it works either way; don't make them approve again
 			}
-			return signedInMsg{id: m.id, s: account.Session{Key: key, Email: email, Linked: true}}
+			sess.Linked = true
+			return signedInMsg{id: m.id, s: sess}
 		})
 
 	case signedInMsg:
 		if m.id != s.id {
 			return s, nil
+		}
+		if m.err == nil && m.s.Profile != "" && m.s.Parent == "" { // it has more than one
+			s.busy.stop()
+			return s, push(newProfilesScreen(m.s, true))
 		}
 		return s, s.finish(m.s, m.err)
 
@@ -188,7 +193,7 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					if email == "" {
 						return nil
 					}
-					pw := newPrompt("password", "", "", func(pw string) tea.Cmd {
+					pw := newPrompt("password", "your stremio password", "", func(pw string) tea.Cmd {
 						if pw == "" {
 							return nil
 						}
@@ -214,7 +219,7 @@ func (s *accountScreen) View() string {
 	var b strings.Builder
 	line := func(t string) { b.WriteString("  " + t + "\n") }
 	if sess := account.Current(); sess.Key != "" {
-		line("signed in as " + bold(sess.Email))
+		line("signed in as " + bold(sess.Label()))
 		if account.Expired() {
 			line(bad("sign-in expired") + grey(" · sign out and in again"))
 		}
@@ -312,28 +317,54 @@ func libraryPush(f store.Favourite, on bool) {
 	}
 }
 
-type uploadAskMsg struct{ titles []store.Local }
+type uploadAskMsg struct {
+	titles []store.Local
+	key    string // who they were listed for
+}
 
 // firstSync takes in the account, then offers to send this device's
 // history up.
 func firstSync() tea.Cmd {
 	return func() tea.Msg {
+		had := len(store.LocalTitles()) > 0
 		account.PullNow()
+		if !had { // all of it came from the account
+			return pulledMsg{}
+		}
+		key := account.Current().Key
 		titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
 			return !account.Handles(l.Type, l.ID) || !account.Mine(l)
 		})
 		if len(titles) > 0 {
-			return uploadAskMsg{titles}
+			return uploadAskMsg{titles, key}
 		}
 		return pulledMsg{}
 	}
 }
 
-func askUpload(titles []store.Local) tea.Cmd {
+// syncProfile takes in a profile just opened. first is one never synced here,
+// which is done whatever the setting.
+func syncProfile(first bool) tea.Cmd {
+	if first {
+		return firstSync()
+	}
+	return func() tea.Msg {
+		account.Pull(true)
+		return pulledMsg{}
+	}
+}
+
+func askUpload(titles []store.Local, key string) tea.Cmd {
 	msg := fmt.Sprintf("send this device's history and favourites (%d titles) to your stremio account? nothing there is removed.", len(titles))
 	return push(newChoice("stremio account", msg, "upload", "not now", func() tea.Cmd {
 		addons := ctx.addons
+		if account.Current().Key != key {
+			return nil
+		}
 		return tea.Batch(toast("uploading…"), func() tea.Msg {
+			if !syncing.Swap(true) { // no switching profile meanwhile
+				defer syncing.Store(false)
+			}
 			n, err := account.Upload(titles, episodesFrom(addons))
 			if err != nil {
 				return toastMsg{text: "stremio: " + err.Error(), isErr: true}
@@ -351,6 +382,10 @@ type syncedMsg struct {
 // syncing guards against a second sync now while one runs.
 var syncing atomic.Bool
 
+// writing counts the other writes to the account under way. They are for the
+// profile open when they began, so switching waits for them.
+var writing atomic.Int32
+
 // startSync pulls the account in and sends up what is newer here.
 func startSync() tea.Cmd {
 	if syncing.Swap(true) {
@@ -364,6 +399,7 @@ func startSync() tea.Cmd {
 }
 
 func syncNow(addons []stremio.Addon) (in, out int, err error) {
+	account.Identify(true) // before the titles are read, as it can change their tags
 	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return !account.Handles(l.Type, l.ID) })
 	return account.SyncNow(titles, episodesFrom(addons))
 }
@@ -394,21 +430,22 @@ func signOut() tea.Cmd {
 	out := func(drop bool) func() tea.Cmd {
 		return func() tea.Cmd {
 			if !drop {
-				if err := account.SignOut(); err != nil {
+				if err := account.SignOut(false); err != nil {
 					return toastErr(err.Error())
 				}
 				return tea.Batch(toast("signed out"), func() tea.Msg { return pulledMsg{} })
 			}
 			addons := ctx.addons
+			writing.Add(1)
 			return tea.Batch(toast("syncing before removing…"), func() tea.Msg {
+				defer writing.Add(-1)
 				_, _, err := syncNow(addons)
 				if err != nil || account.Waiting() > 0 {
 					return toastMsg{text: "couldn't sync, so nothing was removed and you're still signed in", isErr: true}
 				}
-				if err := account.SignOut(); err != nil {
+				if err := account.SignOut(true); err != nil {
 					return toastMsg{text: err.Error(), isErr: true}
 				}
-				store.DropAccount(tag, account.Syncable)
 				store.InvalidateInProgress()
 				return signedOutMsg{}
 			})
@@ -418,7 +455,7 @@ func signOut() tea.Cmd {
 	if n == 0 {
 		return out(false)()
 	}
-	msg := fmt.Sprintf("also remove the %d titles synced with %s from this device? they're synced first. what you watched signed out stays.", n, account.Current().Email)
+	msg := fmt.Sprintf("also remove the %d titles synced with %s from this device? they're synced first. what you watched signed out stays.", n, account.Current().Label())
 	c := newChoice("sign out", msg, "remove", "keep", out(true), out(false))
 	c.defaultNo = true
 	return push(c)

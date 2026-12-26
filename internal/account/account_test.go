@@ -1,6 +1,7 @@
 package account
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +32,56 @@ type fakeAPI struct {
 	busy    bool   // answer 429
 	broken  string // the title that always gets a 500
 	linkOK  bool
-	onGet   func() // runs once, as an item read is answered
+	users   map[string]string // key: the user getUser answers with
+	onGet   func()            // runs once, as an item read is answered
+
+	profiles map[string]*fakeProfile // by user id
+	keys     map[string]string       // key: the user it was made for
+	dead     []string                // keys signed out
+	mixup    string                  // open this user, whoever was asked for
+}
+
+// fakeProfile is a profile's own user, opened with the main key "main-key".
+type fakeProfile struct {
+	name, pin string
+	locked    bool
+	items     map[string]json.RawMessage
+}
+
+// addProfiles sets up an account as Stremio has it: "main", "deez" and
+// "kid", which has a PIN.
+func (f *fakeAPI) addProfiles() {
+	f.profiles = map[string]*fakeProfile{
+		"main": {name: "Master Profile", items: map[string]json.RawMessage{}},
+		"deez": {name: "deez", items: map[string]json.RawMessage{}},
+		"kid":  {name: "kid", pin: "1234", items: map[string]json.RawMessage{}},
+	}
+	f.keys = map[string]string{"main-key": "main"}
+}
+
+func (f *fakeAPI) profileUser(id string) map[string]any {
+	ps := map[string]any{}
+	for id, p := range f.profiles {
+		ps[id] = map[string]any{"name": p.name, "hasPin": p.pin != "", "locked": p.locked}
+	}
+	u := map[string]any{"_id": id, "email": id + "@x.y", "premiumPrefs": map[string]any{"userProfiles": ps}}
+	if id != "main" {
+		u["parent_id"] = "main"
+	}
+	return u
+}
+
+func (f *fakeAPI) ended(key string) bool {
+	for range 100 {
+		f.mu.Lock()
+		ok := slices.Contains(f.dead, key)
+		f.mu.Unlock()
+		if ok {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return false
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +107,48 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": "nope", "code": f.errCode}})
 		return
 	}
+	items := f.items
+	if f.profiles != nil {
+		var key string
+		json.Unmarshal(body["authKey"], &key)
+		who := f.keys[key]
+		fail := func(code int, msg string) {
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "code": code}})
+		}
+		if who == "" {
+			fail(1, "Session does not exist")
+			return
+		}
+		items = f.profiles[who].items
+		switch method {
+		case "getUser":
+			reply(f.profileUser(who))
+			return
+		case "logout":
+			delete(f.keys, key)
+			f.dead = append(f.dead, key)
+			reply(map[string]any{"success": true})
+			return
+		case "authenticateProfile":
+			var id, pin string
+			json.Unmarshal(body["profileId"], &id)
+			json.Unmarshal(body["pin"], &pin)
+			switch p := f.profiles[id]; {
+			case who != "main":
+				fail(57, "Only master accounts can create profiles.")
+			case p == nil:
+				fail(0, "Database error #1")
+			case p.pin != pin:
+				fail(54, "Incorrect PIN.")
+			default:
+				id = cmp.Or(f.mixup, id)
+				k := fmt.Sprintf("%s-key%d", id, len(f.keys)+len(f.dead))
+				f.keys[k] = id
+				reply(map[string]any{"authKey": k, "user": f.profileUser(id)})
+			}
+			return
+		}
+	}
 	switch method {
 	case "create":
 		reply(map[string]any{"success": true, "code": "AB12", "link": "https://link.stremio.com/AB12", "qrcode": "x"})
@@ -68,13 +161,19 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "login":
 		reply(map[string]any{"authKey": "pw-key", "user": map[string]any{"_id": "u1", "email": "a@b.c"}})
 	case "getUser":
+		var key string
+		json.Unmarshal(body["authKey"], &key)
+		if u := f.users[key]; u != "" {
+			reply(json.RawMessage(u))
+			return
+		}
 		reply(map[string]any{"_id": "u1", "email": "a@b.c"})
 	case "datastoreGet":
 		var ids []string
 		json.Unmarshal(body["ids"], &ids)
 		out := []json.RawMessage{}
 		for _, id := range ids {
-			if it, ok := f.items[id]; ok {
+			if it, ok := items[id]; ok {
 				out = append(out, it)
 			}
 		}
@@ -85,7 +184,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(out)
 	case "datastoreMeta":
 		out := [][2]any{}
-		for id, it := range f.items {
+		for id, it := range items {
 			if f.noMeta {
 				break
 			}
@@ -102,7 +201,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, c := range changes {
 			var m map[string]any
 			json.Unmarshal(c, &m)
-			f.items[m["_id"].(string)] = c
+			items[m["_id"].(string)] = c
 			f.puts = append(f.puts, m)
 		}
 		reply(map[string]any{"success": true})
@@ -151,7 +250,7 @@ func setup(t testing.TB) *fakeAPI {
 	unreadMarks = false
 	mu.Unlock()
 	expired.Store(false)
-	forgetSeen()
+	forgetSeen(true)
 	cur.Store(&Session{Key: "k"})
 	t.Cleanup(func() { cur.Store(nil) })
 	return f
@@ -474,8 +573,8 @@ func TestLinkAndLogin(t *testing.T) {
 	if key, err := ReadLink(l.Code); key != "linked-key" || err != nil {
 		t.Fatalf("approved read = %q, %v", key, err)
 	}
-	if email, err := Email("linked-key"); email != "a@b.c" || err != nil {
-		t.Errorf("email = %q, %v", email, err)
+	if s, err := Who("linked-key"); s.Email != "a@b.c" || s.ID != "u1" || err != nil {
+		t.Errorf("who = %+v, %v", s, err)
 	}
 	s, err := Login("x@y.z", "pw")
 	if err != nil || s.Key != "pw-key" || s.Email != "a@b.c" {
@@ -495,7 +594,7 @@ func TestSignOutKeepsLinkedWebSession(t *testing.T) {
 	if Current().Key != "linked-key" {
 		t.Fatal("session didn't survive a restart")
 	}
-	if err := SignOut(); err != nil {
+	if err := SignOut(false); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -793,6 +892,49 @@ func TestTickContinues(t *testing.T) {
 	Flush(2 * time.Second)
 	if st := state(f.last(t)); st["video_id"] != "tt1:2:1" || st["timeOffset"] != 600000.0 {
 		t.Errorf("a tick moved the resume point: %v", st)
+	}
+}
+
+// Ticking the current episode skips a next one that's already watched.
+func TestTickSkipsWatchedNext(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	Progress(tr, 30, 1500, true)
+	Mark(tr, []string{"tt1:1:3"}, true)
+	Flush(2 * time.Second)
+	Mark(tr, []string{"tt1:1:2"}, true)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:2:1" || st["timeOffset"] != 1.0 {
+		t.Errorf("up next after the tick: %v", st)
+	}
+}
+
+// Taking a tick off offers that episode again, unless the one after it is
+// being watched or it wasn't the last one.
+func TestUntickGoesBack(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	Mark(tr, []string{"tt1:1:1", "tt1:1:2"}, true)
+	Flush(2 * time.Second)
+	Mark(tr, []string{"tt1:1:1"}, false)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:1:3" {
+		t.Errorf("an earlier untick moved it: %v", st)
+	}
+	Mark(tr, []string{"tt1:1:2"}, false)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:1:2" || st["timeOffset"] != 1.0 {
+		t.Errorf("up next after the untick: %v", st)
+	}
+
+	Mark(tr, []string{"tt1:1:2"}, true)
+	tr.VideoID = "tt1:1:3"
+	Progress(tr, 600, 1500, true)
+	Flush(2 * time.Second)
+	Mark(tr, []string{"tt1:1:2"}, false)
+	Flush(2 * time.Second)
+	if st := state(f.last(t)); st["video_id"] != "tt1:1:3" || st["timeOffset"] != 600000.0 {
+		t.Errorf("an untick moved the resume point: %v", st)
 	}
 }
 

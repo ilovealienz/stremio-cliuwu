@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"stremio-cliuwu/internal/account"
+	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/store"
 )
 
@@ -53,7 +54,7 @@ func TestHistoryDeleteFollowsSetting(t *testing.T) {
 	if err := account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { account.SignOut() })
+	t.Cleanup(func() { account.SignOut(false) })
 
 	cfg.AccountDeletes = "always"
 	s.remove("t", "q", false, l, r)
@@ -96,7 +97,7 @@ func TestRemoveTitleCountsEntries(t *testing.T) {
 }
 
 func TestUploadOffer(t *testing.T) {
-	msg := askUpload(make([]store.Local, 2))()
+	msg := askUpload(make([]store.Local, 2), account.Current().Key)()
 	c, ok := msg.(pushMsg).s.(*confirmScreen)
 	if !ok || c.yesLabel != "upload" || c.onNo != nil || !strings.Contains(c.message, "(2 titles)") {
 		t.Fatalf("offer = %+v", msg)
@@ -120,5 +121,39 @@ func TestEntryLabel(t *testing.T) {
 	}
 	if l := entryLabel(store.HistoryEntry{Name: "Show", Season: 1, Episode: 2, VideoID: "tt1:1:2"}); l != "Show S01E02" {
 		t.Errorf("episode = %q", l)
+	}
+}
+
+// Rows added above the cursor, by a sync or the next episode, don't move it
+// onto another title.
+func TestCursorStaysOnItsTitle(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{HistoryMax: 100}})
+	store.ClearAllHistory()
+	add := func(id string) {
+		store.AddHistory(store.HistoryEntry{ID: id, Type: "movie", Name: id, VideoID: id}, 100)
+		store.UpdatePosition(id, 5000, 6000)
+		store.ToggleFav(store.Favourite{ID: id, Type: "movie", Name: id})
+	}
+	t.Cleanup(func() {
+		store.ClearAllHistory()
+		for _, f := range store.LoadFavs().Items {
+			store.RemoveFav(f)
+		}
+	})
+	add("tt8001")
+	add("tt8002")
+	h, g, f := newHistoryScreen(), newHistoryScreen(), newFavsScreen()
+	g.grouped = true
+	g.rebuild()
+	at := func() [3]string {
+		return [3]string{h.entries[h.list.Selected()].ID, g.shows[g.list.Selected()].ID, f.favs[f.list.Selected()].ID}
+	}
+	was := at()
+	add("tt8003")
+	h.Update(player.StateMsg{})
+	g.rebuild()
+	f.rebuild()
+	if now := at(); now != was {
+		t.Fatalf("moved from %v to %v", was, now)
 	}
 }

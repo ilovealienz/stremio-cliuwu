@@ -25,6 +25,7 @@ type Remote struct {
 	Watched, Played bool
 	Next            bool   // VideoID is only next to watch: nothing of it played
 	Bits            string // the account's watched episodes, read later
+	NoTicks         bool   // Bits has none watched
 	Library         bool   // in the account's Library: a favourite
 }
 
@@ -68,6 +69,10 @@ func ApplyRemote(items []Remote) int {
 			key = epKey(it.Season, it.Episode)
 		}
 		old := hist.data.Shows[it.ID]
+		if it.NoTicks {
+			bits = old.dropBits(it.Bits) || bits
+			it.Bits = ""
+		}
 		// A library played there gets a row, even with nothing to resume: it
 		// opens to its list.
 		row := it.Type == "other" && it.Played && !hist.showInRecent(it.ID)
@@ -94,6 +99,9 @@ func ApplyRemote(items []Remote) int {
 		}
 		if old == nil && !it.Played && !next && !it.Watched && it.Bits == "" {
 			continue // only in the Library: nothing for history
+		}
+		if old == nil && it.Bits == "" && !row && key != "" && hist.deleted(it.ID+" "+key, it.At) {
+			continue // all it has is an episode deleted here
 		}
 		m := stremio.Meta{Name: it.Name, Type: it.Type}
 		if old == nil {
@@ -236,6 +244,23 @@ func (sh *showState) addBits(f string, at int64) {
 		}
 		sh.More[i] = remoteField{f, at}
 	}
+}
+
+// dropBits forgets a field from f's item not read yet: it was unticked since.
+func (sh *showState) dropBits(f string) bool {
+	if sh == nil || f == "" {
+		return false
+	}
+	n := len(sh.More)
+	sh.More = slices.DeleteFunc(sh.More, func(m remoteField) bool { return bitsKey(m.F) == bitsKey(f) })
+	if sh.RemoteBits == "" || bitsKey(sh.RemoteBits) != bitsKey(f) {
+		return len(sh.More) < n
+	}
+	sh.RemoteBits, sh.RemoteAt = "", 0
+	if len(sh.More) > 0 {
+		sh.RemoteBits, sh.RemoteAt, sh.More = sh.More[0].F, sh.More[0].At, sh.More[1:]
+	}
+	return true
 }
 
 // ApplyRemoteBits ticks episodes the account's field has watched, once read

@@ -94,7 +94,7 @@ func TestAccountRowsInSettings(t *testing.T) {
 	}
 
 	account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true})
-	t.Cleanup(func() { account.SignOut(); syncing.Store(false) })
+	t.Cleanup(func() { account.SignOut(false); syncing.Store(false) })
 	s = newSettingsScreen()
 	s.SetSize(120, 40)
 	if slices.Contains(labels(s), "sign in") {
@@ -115,7 +115,7 @@ func TestAccountRowsInSettings(t *testing.T) {
 
 	// Signed out from further down: the cursor lands on sign in.
 	s.list.Focus(len(s.rows) - 1)
-	account.SignOut()
+	account.SignOut(false)
 	s.rebuild()
 	if i := s.list.Selected(); s.rows[i].label != "sign in" {
 		t.Errorf("cursor on %q after signing out", s.rows[i].label)

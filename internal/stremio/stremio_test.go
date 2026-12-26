@@ -258,3 +258,15 @@ func TestReleaseName(t *testing.T) {
 		t.Errorf("ReleaseName from filename = %q", ReleaseName(st))
 	}
 }
+
+func TestExtractResRemaster(t *testing.T) {
+	for in, want := range map[string]string{
+		"Movie.1999.4K.Remastered.1080p.mkv": "1080P",
+		"Torrentio 4k":                       "4K",
+		"Movie 2160p 4K":                     "4K",
+	} {
+		if got := ExtractRes(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+}

@@ -58,6 +58,7 @@ func (b busy) view() string {
 type promptScreen struct {
 	baseScreen
 	title  string
+	ask    string // shown above the input, where the title isn't enough
 	help   []string
 	ti     textinput.Model
 	onDone func(string) tea.Cmd
@@ -115,6 +116,9 @@ func (s *promptScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 
 func (s *promptScreen) View() string {
 	var b strings.Builder
+	if s.ask != "" {
+		b.WriteString(clamp("  "+bold(s.ask), s.w) + "\n\n")
+	}
 	b.WriteString("  " + s.ti.View() + "\n")
 	wrap := lipgloss.NewStyle()
 	if s.w > 0 {

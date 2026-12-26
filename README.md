@@ -201,6 +201,9 @@ open, press `R` on the stream list to fetch fresh ones.
 Optional. **Sign in** under settings, and what you watch and favourite syncs both
 ways. Turn **auto sync** off to do it only on **sync now**. Addons aren't synced.
 
+If the account has more than one profile, you pick who's watching. **Switch
+profile** in settings changes it later. Each has its own history and favourites.
+
 ## Config
 
 Everything is in `%APPDATA%\stremio-cliuwu\` on Windows.
@@ -214,6 +217,7 @@ Everything is in `%APPDATA%\stremio-cliuwu\` on Windows.
 | `~/.local/share/stremio-cliuwu/account.json` | your Stremio sign-in, keep it private |
 | `~/.local/state/stremio-cliuwu/history.json` | positions and watched state |
 | `~/.local/state/stremio-cliuwu/downloads.json` | |
+| `profiles/` in those two folders | history and favourites of the other Stremio profiles |
 
 Everything in `config.json` is editable from the settings screen, so you
 shouldn't need to touch these by hand.
