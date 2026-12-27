@@ -33,7 +33,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 	if !signedIn() {
 		return 0, nil
 	}
-	rows, err := metaRows(key)
+	rows, err := listRows(key)
 	if err != nil {
 		return 0, pullErr(key, err)
 	}
@@ -53,7 +53,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 	for _, l := range parts {
 		id := l.acc
 		ms, has := rows[id]
-		ticks := (l.MovieWatched || len(l.Watched) > 0) && l.Acc == "" // never synced
+		ticks := (l.MovieWatched || len(l.Watched) > 0) && !l.Synced
 		if !has || ms < l.At*1000 || l.Fav && !lib[id] && !slices.ContainsFunc(l.also, func(x string) bool { return lib[x] }) || before == nil && ticks || (whole || before[id] != 0) && l.At*1000 > l.synced(before) {
 			todo = append(todo, l)
 		}
@@ -62,16 +62,25 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 
 	n, left := 0, 0
 	built := map[string]bool{}
-	for len(todo) > 0 {
-		chunk := todo[:min(batch, len(todo))]
-		todo = todo[len(chunk):]
+	send := func(chunk []part) error {
+		// Read before the items: slow lists would leave time for another
+		// device's change to be written over.
+		lists := map[string][]stremio.Video{}
+		for _, l := range chunk {
+			if _, ok := lists[l.ID]; !ok && l.Type == "series" && (len(l.Watched) > 0 || l.Pos > 0) {
+				lists[l.ID] = videos(l.Local)
+			}
+		}
+		videos := func(l store.Local) []stremio.Video { return lists[l.ID] }
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		ids := make([]string, len(chunk))
 		for i, l := range chunk {
 			ids[i] = l.acc
 		}
 		raws, err := getItems(key, ids)
 		if err != nil {
-			return n, pullErr(key, err)
+			return pullErr(key, err)
 		}
 		have := map[string][]byte{}
 		for _, raw := range raws {
@@ -82,17 +91,28 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 		}
 		put := map[string]json.RawMessage{}
 		at := now()
+		still := map[string]store.Local{}
+		for _, l := range store.LocalTitles() {
+			still[l.ID] = l
+		}
 		for _, l := range chunk {
+			if l.Listed && !l.keep(still) {
+				continue
+			}
 			id := l.acc
 			since := int64(math.MaxInt64) // not synced since signing in: the account's newer copy wins
 			switch {
 			case before[id] != 0:
 				since = l.synced(before)
-			case built[id] || before == nil && l.Acc == "" || whole:
+			case built[id] || before == nil && !l.Synced || whole:
 				since = 0 // never synced, or another part of the same anime went first
 			}
-			if has := rows[id]; has != 0 && have[id] == nil {
-				left++
+			if _, has := rows[id]; have[id] == nil && (has || hasTitle(key, id)) {
+				left++ // a new item would replace the account's
+				continue
+			}
+			if !built[id] && oldCopy(id, have[id], rows) {
+				left++ // so would an old copy
 				continue
 			}
 			if l.rest && have[id] == nil {
@@ -107,16 +127,24 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 			}
 		}
 		if len(put) == 0 {
-			continue
+			return nil
 		}
 		out := make([]json.RawMessage, 0, len(put))
 		for _, b := range put {
 			out = append(out, b)
 		}
 		if err := putItems(key, out, raws); err != nil {
-			return n, pullErr(key, err)
+			return pullErr(key, err)
 		}
 		n += len(out)
+		return nil
+	}
+	for len(todo) > 0 {
+		chunk := todo[:min(batch, len(todo))]
+		todo = todo[len(chunk):]
+		if err := send(chunk); err != nil {
+			return n, err
+		}
 	}
 	if left > 0 {
 		return n, fmt.Errorf("sent %d titles, %d not: their episodes or stremio's copy didn't load", n, left)
@@ -130,6 +158,29 @@ type part struct {
 	acc  string   // the account's id
 	rest bool     // another of the title's items was played last
 	also []string // the title's other items there
+}
+
+// keep leaves out what was deleted or unticked here since l was listed. It
+// reports whether anything is left.
+func (l *part) keep(still map[string]store.Local) bool {
+	now, ok := still[l.ID]
+	if !ok {
+		now = still[store.LocalID(l.ID, "")] // taken in by its anime, or gone
+	}
+	l.Fav = l.Fav && now.Fav
+	l.MovieWatched = l.MovieWatched && now.MovieWatched
+	if now.Pos == 0 {
+		l.Pos = 0
+	}
+	var eps [][2]int
+	var at []int64
+	for i, se := range l.Watched {
+		if slices.Contains(now.Watched, se) {
+			eps, at = append(eps, se), append(at, l.WatchedAt[i])
+		}
+	}
+	l.Watched, l.WatchedAt = eps, at
+	return now.ID != "" && (l.Fav || l.MovieWatched || l.Pos > 0 || l.Done || len(eps) > 0)
 }
 
 // synced is when any of the title's items was last synced: a tick read from

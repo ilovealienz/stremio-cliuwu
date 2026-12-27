@@ -44,6 +44,9 @@ func Profiles(s Session) ([]Profile, error) {
 	for id, p := range u.Prefs.Profiles {
 		out = append(out, Profile{ID: id, Name: cmp.Or(stremio.CleanLine(p.Name), "unnamed"), Main: id == u.ID, HasPIN: p.HasPIN, Locked: p.Locked})
 	}
+	if _, ok := u.Prefs.Profiles[u.ID]; !ok { // the others are gone
+		out = append(out, Profile{ID: u.ID, Name: cmp.Or(stremio.CleanLine(u.Email), "main"), Main: true})
+	}
 	slices.SortFunc(out, func(a, b Profile) int {
 		if a.Main != b.Main {
 			if a.Main {

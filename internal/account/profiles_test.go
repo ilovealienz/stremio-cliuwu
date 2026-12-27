@@ -336,9 +336,6 @@ func TestPushAcrossSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	Flush(time.Second)
-	f.mu.Lock()
-	n := len(f.calls)
-	f.mu.Unlock()
 	mu.Lock()
 	done := make(chan bool)
 	go func() { done <- step() }() // has main's key, and waits for mu
@@ -347,13 +344,15 @@ func TestPushAcrossSwitch(t *testing.T) {
 	gather = time.Time{}
 	marks = []mark{{t: Track{ShowID: "tt200", VideoID: "tt200", Type: "movie"}, on: true, isAll: true}}
 	mu.Unlock()
-	if !<-done {
-		t.Error("it isn't tried again")
-	}
+	<-done
+	Flush(time.Second)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.calls) != n {
-		t.Errorf("sent deez's change with main's key: %v", f.calls[n:])
+	if f.profiles["main"].items["tt200"] != nil {
+		t.Error("sent deez's change with main's key")
+	}
+	if f.profiles["deez"].items["tt200"] == nil {
+		t.Error("it isn't tried again")
 	}
 }
 
@@ -440,10 +439,41 @@ func TestProfileAddedLater(t *testing.T) {
 			t.Errorf("saved %+v", Current())
 		}
 		n = asked()
-		Identify(true)
+		named.Store(false)
+		Identify(false)
 		if asked() != n {
 			t.Error("asks on with the name known")
 		}
 		SignOut(false)
+	}
+}
+
+// A new name shows after sync now, and a profile deleted elsewhere leaves the
+// main one to go back to.
+func TestProfileChangedElsewhere(t *testing.T) {
+	f := profileSetup(t)
+	openAs(t, "deez", "")
+	f.set(func() { f.profiles["deez"].name = "renamed" })
+	Identify(true)
+	if got := Current(); got.Label() != "renamed" || got.Main != "main-key" || got.Parent != "main" {
+		t.Errorf("now %+v", got)
+	}
+	var saved Session
+	b, _ := os.ReadFile(sessionFile())
+	if json.Unmarshal(b, &saved); saved != Current() {
+		t.Errorf("saved %+v", saved)
+	}
+
+	f.set(func() { f.gone = true; delete(f.keys, Current().Key) })
+	ps, err := Profiles(Current())
+	if err != nil || len(ps) != 1 || !ps[0].Main || ps[0].ID != "main" {
+		t.Fatalf("listed %+v, %v", ps, err)
+	}
+	to, err := OpenProfile(Current(), ps[0], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SignIn(to); err != nil || Current().Key != "main-key" {
+		t.Errorf("now %+v, %v", Current(), err)
 	}
 }

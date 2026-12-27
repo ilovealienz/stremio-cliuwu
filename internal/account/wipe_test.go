@@ -32,6 +32,25 @@ func TestWipeOnePartKeepsTheOther(t *testing.T) {
 	}
 }
 
+// Part 2's rows have aged out of the list: deleting part 1 still leaves it.
+func TestWipeOnePartKeepsAnOlderOne(t *testing.T) {
+	f := setup(t)
+	store.AddHistory(store.HistoryEntry{ID: "kitsu:94", Name: "P2", Type: "series", Source: "anime", Season: 2, Episode: 1, VideoID: "tt56:2:1"}, 0)
+	store.NoteAlias("kitsu:94", "tt56")
+	c := store.CfgNow()
+	defer store.UseConfig(c)
+	c.HistoryMax = 1
+	store.UseConfig(c)
+	store.AddHistory(store.HistoryEntry{ID: "kitsu:93", Name: "P1", Type: "series", Source: "anime", Season: 1, Episode: 1, VideoID: "tt56:1:1"}, 0)
+	store.ClearShow("tt0") // reads the list again, as a restart does
+	f.items["tt56"] = accItem("tt56", "series", "2026-12-10T10:00:00.000Z", `{"timeOffset":0,"watched":"tt56:2:1:1:eJxjBAAAAgAC"}`)
+	Wipe(Track{ShowID: "kitsu:93", VideoID: "kitsu:93", Name: "P1", Type: "series"})
+	Flush(2 * time.Second)
+	if w := state(f.last(t))["watched"]; w != "tt56:2:1:1:eJxjBAAAAgAC" {
+		t.Errorf("part 2's ticks wiped: %v", w)
+	}
+}
+
 // Clearing everything reaches a debrid library's packs, which sync too.
 func TestWipeAllTakesLibraryPacks(t *testing.T) {
 	f := setup(t)

@@ -33,9 +33,10 @@ type profilesMsg struct {
 }
 
 type profileOpenedMsg struct {
-	id  poster.AsyncID
-	s   account.Session
-	err error
+	id    poster.AsyncID
+	s     account.Session
+	err   error
+	unpin *account.Profile // opened without a pin
 }
 
 // signedInAsMsg closes the sign-in screens and syncs.
@@ -122,6 +123,10 @@ func (s *profilesScreen) pick(p account.Profile) tea.Cmd {
 	if !p.HasPIN {
 		return s.open(p, "")
 	}
+	return s.askPIN(p)
+}
+
+func (s *profilesScreen) askPIN(p account.Profile) tea.Cmd {
 	pin := newPrompt("pin for "+p.Name, "4 digits", "", func(pin string) tea.Cmd {
 		if pin == "" {
 			return nil
@@ -141,7 +146,11 @@ func (s *profilesScreen) open(p account.Profile, pin string) tea.Cmd {
 		if err == nil {
 			account.Flush(5 * time.Second) // what waits for the one being left
 		}
-		return profileOpenedMsg{id: id, s: to, err: err}
+		m := profileOpenedMsg{id: id, s: to, err: err}
+		if pin == "" {
+			m.unpin = &p
+		}
+		return m
 	})
 }
 
@@ -197,6 +206,10 @@ func (s *profilesScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		if m.err != nil {
 			s.err = m.err.Error()
 			if errors.Is(m.err, account.ErrPIN) {
+				if m.unpin != nil { // it got one since the list was read
+					s.err = ""
+					return s, s.askPIN(*m.unpin)
+				}
 				s.err = "wrong pin"
 			}
 			return s, nil

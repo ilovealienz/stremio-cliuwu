@@ -27,6 +27,10 @@ func TestPickWaits(t *testing.T) {
 		t.Fatal("took the locked choice at once")
 	}
 	p.opened = p.opened.Add(-5 * time.Second)
+	if _, cmd := p.Update(key("2")); cmd != nil {
+		t.Fatal("taken by a key held through the wait")
+	}
+	p.early = p.early.Add(-freshPress)
 	if _, cmd := p.Update(key("2")); cmd == nil {
 		t.Fatal("still locked after the wait")
 	}
@@ -57,7 +61,12 @@ func TestHistoryDeleteFollowsSetting(t *testing.T) {
 	t.Cleanup(func() { account.SignOut(false) })
 
 	cfg.AccountDeletes = "always"
-	s.remove("t", "q", false, l, r)
+	c := s.remove("t", "q", false, l, r)().(pushMsg).s.(*confirmScreen)
+	if local != 1 || remote != 0 || !c.defaultNo {
+		t.Fatalf("always didn't ask: local %d remote %d", local, remote)
+	}
+	c.Update(key("d"))
+	c.Update(key("y"))
 	if local != 2 || remote != 1 {
 		t.Fatalf("always: local %d remote %d", local, remote)
 	}
@@ -82,16 +91,19 @@ func TestHistoryDeleteFollowsSetting(t *testing.T) {
 	}
 }
 
-// A library with nothing finished is in the list too.
-func TestRemoveTitleCountsEntries(t *testing.T) {
+func TestRemoveTitleQuestion(t *testing.T) {
 	useCtx(t, &appCtx{cfg: &store.Config{}})
-	for n, want := range map[int]string{0: "remove Pack?", 3: "remove Pack and all 3 of its entries?"} {
+	for _, c := range []struct {
+		typ  string
+		n    int
+		want string
+	}{{"other", 0, "remove Pack?"}, {"series", 3, "remove Pack and everything watched of it?"}, {"movie", 1, "remove Pack?"}} {
 		s := newHistoryScreen()
-		s.grouped, s.shows = true, []store.ShowSummary{{Name: "Pack", Type: "other", Episodes: n}}
+		s.grouped, s.shows = true, []store.ShowSummary{{Name: "Pack", Type: c.typ, Episodes: c.n}}
 		s.list.SetItems([]Item{{Label: "Pack"}})
 		_, cmd := s.Update(key("d"))
-		if got := cmd().(pushMsg).s.(*confirmScreen).message; got != want {
-			t.Errorf("%d files: %q", n, got)
+		if got := cmd().(pushMsg).s.(*confirmScreen).message; got != c.want {
+			t.Errorf("%s, %d: %q", c.typ, c.n, got)
 		}
 	}
 }
@@ -155,5 +167,46 @@ func TestCursorStaysOnItsTitle(t *testing.T) {
 	f.rebuild()
 	if now := at(); now != was {
 		t.Fatalf("moved from %v to %v", was, now)
+	}
+}
+
+// A held d stops at the question, so it can't empty the account's Library.
+func TestFavouriteRemovalAsks(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}})
+	favs := []store.Favourite{{ID: "tt8101", Type: "movie", Name: "A"}, {ID: "tt8102", Type: "series", Name: "B"}, {ID: "tt8102", Type: "series", Name: "B", Season: 2}}
+	for _, f := range favs {
+		store.ToggleFav(f)
+	}
+	t.Cleanup(func() {
+		for _, f := range favs {
+			store.RemoveFav(f)
+		}
+	})
+	if err := account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { account.SignOut(false) })
+	account.SetManual(true) // nothing to send it to
+	t.Cleanup(func() { account.SetManual(false) })
+
+	s := newFavsScreen()
+	_, cmd := s.Update(key("d"))
+	c, ok := cmd().(pushMsg)
+	if !ok || len(store.LoadFavs().Items) != 3 || account.Waiting() != 0 {
+		t.Fatalf("removed without asking: %d left", len(store.LoadFavs().Items))
+	}
+	c.s.Update(key("d"))
+	c.s.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(store.LoadFavs().Items) != 3 {
+		t.Fatal("d or enter took it off")
+	}
+	c.s.Update(key("y"))
+	if left := store.LoadFavs().Items; len(left) != 2 || left[0].ID != "tt8102" || account.Waiting() != 1 {
+		t.Fatalf("after y: %+v, %d waiting", left, account.Waiting())
+	}
+	s.list.Focus(1)
+	s.Update(key("d")) // a season is only kept here
+	if left := store.LoadFavs().Items; len(left) != 1 || left[0].Season != 0 || account.Waiting() != 1 {
+		t.Fatalf("season: %+v, %d waiting", left, account.Waiting())
 	}
 }

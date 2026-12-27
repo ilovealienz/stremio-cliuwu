@@ -233,6 +233,7 @@ type Favourite struct {
 
 type FavouriteList struct {
 	Items []Favourite `json:"items"`
+	Stamp int64       `json:"stamp,omitempty"` // see Stamp
 }
 
 // ── History ───────────────────────────────────────────────────────────────────

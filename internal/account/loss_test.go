@@ -301,6 +301,7 @@ func TestMarkInFlightStillWaits(t *testing.T) {
 
 func TestManualDropsOpenPlay(t *testing.T) {
 	f := setup(t)
+	f.items["tt1"] = accItem("tt1", "series", iso(now().Add(-time.Hour)), `{}`)
 	Progress(show(), 200, 1440, false)
 	Flush(2 * time.Second)
 	SetManual(true)
@@ -542,8 +543,8 @@ func TestQuickTicksGoTogether(t *testing.T) {
 		t.Fatalf("%d of 5 changes left after a kill", n)
 	}
 	Flush(2 * time.Second)
-	if n := f.set(func() {}) - before; n != 4 {
-		t.Errorf("%d requests for two titles, want 4", n)
+	if n := f.set(func() {}) - before; n != 5 { // the film is new: its list is asked too
+		t.Errorf("%d requests for two titles, want 5", n)
 	}
 	var it struct {
 		Removed bool

@@ -1,6 +1,8 @@
 package stremio
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -45,7 +47,7 @@ func TestGetSubtitles(t *testing.T) {
 		t.Fatalf("subtitle addons = %d", n)
 	}
 
-	got := GetSubtitles(addons, SubsQuery{MediaType: "series", VideoID: "tt1:1:1", Hash: "h"}, "fre, eng")
+	got, _ := GetSubtitles(addons, SubsQuery{MediaType: "series", VideoID: "tt1:1:1", Hash: "h"}, "fre, eng")
 	var order []string
 	for _, s := range got {
 		order = append(order, s.ID+"/"+LangName(s.Lang)+"/"+s.Addon)
@@ -95,7 +97,8 @@ func TestGetSubtitlesByImdbID(t *testing.T) {
 	}
 	ids := func(q SubsQuery) string {
 		var out []string
-		for _, s := range GetSubtitles(addons, q, "eng") {
+		subs, _ := GetSubtitles(addons, q, "eng")
+		for _, s := range subs {
 			out = append(out, s.ID)
 		}
 		return strings.Join(out, " ")
@@ -112,6 +115,56 @@ func TestGetSubtitlesByImdbID(t *testing.T) {
 	ids(SubsQuery{MediaType: "movie", VideoID: "tt9"})
 	if n := w.count("meta.test/meta/movie/tt9.json"); n != 0 {
 		t.Errorf("looked up a film that already has its imdb id")
+	}
+}
+
+// limited answers 429 for one path.
+type limited struct {
+	*world
+	path string
+}
+
+func (l limited) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host+r.URL.EscapedPath() == l.path {
+		rec := httptest.NewRecorder()
+		rec.WriteHeader(http.StatusTooManyRequests)
+		return rec.Result(), nil
+	}
+	return l.world.RoundTrip(r)
+}
+
+// A list that's short because an addon failed is reported and asked for again.
+func TestGetSubtitlesAddonDown(t *testing.T) {
+	sub := func(id string) any {
+		return map[string]any{"subtitles": []any{map[string]any{"id": id, "url": "https://s/" + id + ".srt", "lang": "eng"}}}
+	}
+	w := useWorld(t, map[string]any{
+		"meta.test/meta/movie/kitsu:1.json":   map[string]any{"meta": map[string]any{"id": "kitsu:1", "name": "Film", "imdb_id": "tt1"}},
+		"a.test/subtitles/movie/kitsu:1.json": sub("a"),
+		"b.test/subtitles/movie/tt1.json":     sub("b"),
+	})
+	addons := []Addon{
+		manifestAddon("meta.test", `{"name":"Meta","types":["movie"],"resources":["meta"]}`),
+		manifestAddon("a.test", `{"name":"A","resources":["subtitles"]}`),
+		manifestAddon("b.test", `{"name":"B","resources":["subtitles"]}`),
+	}
+	q := SubsQuery{MediaType: "movie", VideoID: "kitsu:1"}
+	for _, c := range []struct {
+		down         string
+		subs, failed int
+	}{
+		{"meta.test/meta/movie/kitsu:1.json", 1, 0},
+		{"b.test/subtitles/movie/tt1.json", 1, 1},
+		{"b.test/subtitles/movie/kitsu:1.json", 2, 0}, // answered by imdb id
+	} {
+		HTTPClient.Transport = limited{w, c.down}
+		if subs, failed := GetSubtitles(addons, q, "eng"); len(subs) != c.subs || failed != c.failed {
+			t.Errorf("%s down: %d subtitles, %d failed", c.down, len(subs), failed)
+		}
+	}
+	n := w.count("a.test/subtitles/movie/kitsu:1.json")
+	if subs, _ := GetSubtitles(addons, q, "eng"); len(subs) != 2 || w.count("a.test/subtitles/movie/kitsu:1.json") != n {
+		t.Error("the whole list wasn't kept")
 	}
 }
 

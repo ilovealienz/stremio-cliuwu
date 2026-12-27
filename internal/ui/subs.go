@@ -16,8 +16,9 @@ import (
 // stream list is long gone.
 
 type subsLoadedMsg struct {
-	id   poster.AsyncID
-	subs []stremio.Subtitle
+	id     poster.AsyncID
+	subs   []stremio.Subtitle
+	failed int // addons that failed to answer
 }
 
 type subsScreen struct {
@@ -71,9 +72,11 @@ func (s *subsScreen) Init() tea.Cmd {
 	return tea.Batch(
 		s.busy.start("looking for subtitles…"),
 		func() tea.Msg {
+			found, failed := stremio.GetSubtitles(addons, q, lang)
 			return subsLoadedMsg{
-				id:   id,
-				subs: stremio.MergeSubtitles(shipped, stremio.GetSubtitles(addons, q, lang), lang),
+				id:     id,
+				subs:   stremio.MergeSubtitles(shipped, found, lang),
+				failed: failed,
 			}
 		},
 	)
@@ -217,6 +220,9 @@ func (s *subsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		s.subs = m.subs
 		s.collectLangs()
 		s.rebuild()
+		if m.failed > 0 {
+			return s, toastErr(plural(m.failed, "addon") + " failed — R asks again")
+		}
 		return s, nil
 
 	case player.SubtitleAddedMsg:

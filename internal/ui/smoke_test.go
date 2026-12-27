@@ -609,6 +609,15 @@ func TestSubsScreenCopiesShipped(t *testing.T) {
 	}
 }
 
+// Subtitles that failed to load say so, like a stream list.
+func TestSubsScreenAddonDown(t *testing.T) {
+	r := smokeApp(t, 100, 24)
+	stremio.ClearCaches()
+	stremio.HTTPClient.Transport = offline{}
+	r.do(push(newSubsScreen("A Film", stremio.SubsQuery{MediaType: "movie", VideoID: "tt100"}, nil)), 0)
+	r.waitView("1 addon failed — R asks again")
+}
+
 type offline struct{}
 
 func (offline) RoundTrip(r *http.Request) (*http.Response, error) {

@@ -168,7 +168,7 @@ func Aliases(id string) []string {
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
 	hist.load()
-	if sh := hist.data.Shows[id]; sh != nil {
+	if sh := hist.data.Shows[id]; sh != nil && !hist.isOrder(id) { // one from before it was known as one is wrong
 		return slices.Clone(sh.Also)
 	}
 	return nil

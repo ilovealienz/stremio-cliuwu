@@ -12,7 +12,7 @@ var favMu sync.Mutex
 func LoadFavs() FavouriteList {
 	var fl FavouriteList
 	if readJSON(favsFile(), &fl) != nil {
-		return FavouriteList{}
+		return FavouriteList{Stamp: noFile}
 	}
 	return fl
 }

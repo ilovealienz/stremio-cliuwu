@@ -574,7 +574,7 @@ func TestLibraryRowKnownFile(t *testing.T) {
 // one part played here since, but not on one unticked here since.
 func TestTicksOnPlayedEpisodes(t *testing.T) {
 	freshHist(t)
-	at := time.Now().Unix() + 1000
+	at := time.Now().Unix() - 1000
 	ApplyRemote([]Remote{{ID: "tt1", Name: "Show", Type: "series", At: at, LastWatched: at,
 		VideoID: "tt1:1:1", Season: 1, Episode: 1, Known: true, Bits: "x", Played: true}})
 	hist.data.Shows["tt1"].Eps["1:2"] = &epState{P: 300, D: 1440, T: at + 5}
@@ -763,5 +763,45 @@ func TestDeletedEpisodeLeavesNoEmptyShow(t *testing.T) {
 	ApplyRemote([]Remote{r})
 	if Has("tt3") {
 		t.Error("the show is back with nothing in it")
+	}
+}
+
+// Watched with the clock ahead: once it is right again, that isn't newer than
+// all that happens on the account.
+func TestPlayedWithClockAhead(t *testing.T) {
+	freshHist(t)
+	LoadHistory()
+	now := time.Now().Unix()
+	hist.data.Shows["tt1"] = &showState{Name: "Show", Type: "series", SeenAt: now + 1e6, Eps: map[string]*epState{
+		"1:1": {W: true, T: now - 500}, "1:2": {P: 600, D: 1440, T: now + 1e6}, "1:3": {W: true, T: now + 1e6}}}
+	l := LocalTitles()[0]
+	if l.At != now-500 || l.LastWatched != 0 || l.Episode != 1 || l.Pos != 0 {
+		t.Errorf("for the account: %+v", l)
+	}
+	for i, at := range l.WatchedAt {
+		if at > now {
+			t.Errorf("%v watched at %d", l.Watched[i], at)
+		}
+	}
+	ApplyRemote([]Remote{{ID: "tt1", Name: "Show", Type: "series", At: now, LastWatched: now,
+		VideoID: "tt1:1:2", Season: 1, Episode: 2, Known: true, Pos: 900, Dur: 1440, Played: true}})
+	if p, _, _ := GetPositionByEpisode("tt1", 1, 2); p != 900 {
+		t.Errorf("position = %v, want the account's", p)
+	}
+	Settle(func(id string) int64 { return now - 60 })
+	if e := hist.data.Shows["tt1"].Eps["1:3"]; e.T != now-60 || !e.W || hist.data.Shows["tt1"].latest() > now {
+		t.Errorf("not settled: %+v", e)
+	}
+}
+
+// Part way through here, then put in the Library on another device that never
+// played it: the resume point stays.
+func TestLibraryChangeKeepsPosition(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{ID: "tt1", Name: "F", Type: "movie", Source: "movie", VideoID: "tt1"}, 0)
+	UpdatePosition("tt1", 900, 6000)
+	ApplyRemote([]Remote{{ID: "tt1", Type: "movie", At: time.Now().Unix() + 60, Library: true}})
+	if p, d, _ := GetPosition("tt1"); p != 900 || d != 6000 {
+		t.Errorf("at %v of %v, want 900 of 6000", p, d)
 	}
 }

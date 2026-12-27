@@ -93,10 +93,11 @@ var named atomic.Bool
 
 // Identify looks up the id of a session saved without one, and moves what
 // was tagged for it to the new tag. A session without a profile name is looked
-// up once a run, and with again, as another profile gives it one.
+// up once a run, as another profile gives it one, and any with again, as it
+// may have been renamed.
 func Identify(again bool) {
 	was := cur.Load()
-	if was == nil || expired.Load() || was.ID != "" && (was.Profile != "" || named.Swap(true) && !again) || !pendingRead() {
+	if was == nil || expired.Load() || was.ID != "" && (was.Profile != "" || named.Swap(true)) && !again || !pendingRead() {
 		return
 	}
 	u, err := Who(was.Key)
@@ -106,7 +107,7 @@ func Identify(again bool) {
 	if was.ID != "" {
 		signMu.Lock()
 		defer signMu.Unlock()
-		if cur.Load() == was && u.ID == was.ID && u.Profile != "" {
+		if cur.Load() == was && u.ID == was.ID && u.Profile != "" && u.Profile != was.Profile {
 			s := *was
 			s.Profile = u.Profile
 			cur.Store(&s)

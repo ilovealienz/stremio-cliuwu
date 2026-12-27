@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"stremio-cliuwu/internal/cache"
@@ -131,14 +132,15 @@ func SubsKey(q SubsQuery) string {
 	return q.MediaType + ":" + q.VideoID + ":" + q.Hash + ":" + q.Filename
 }
 
-func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
+// Also returns how many addons failed to answer; a short list isn't cached.
+func GetSubtitles(addons []Addon, q SubsQuery, lang string) ([]Subtitle, int) {
 	videoID, mediaType := q.VideoID, q.MediaType
 	if videoID == "" {
-		return nil
+		return nil, 0
 	}
 	key := SubsKey(q)
 	if v, ok := CacheSubs.Get(key); ok {
-		return v
+		return v, 0
 	}
 	if mediaType == "" {
 		mediaType = "movie"
@@ -147,10 +149,12 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 	// A film listed under a kitsu or tmdb id has an imdb one too, which is
 	// all that most subtitle addons know. Looked up when one needs it.
 	imdb := func() string { return "" }
+	var noMeta atomic.Bool
 	usable := SubtitleAddons(addons, mediaType, videoID)
 	if mediaType == "movie" && !strings.HasPrefix(videoID, "tt") {
 		imdb = sync.OnceValue(func() string {
-			d, _ := FetchMetaDetail(addons, mediaType, videoID, "", false)
+			d, ok := FetchMetaDetail(addons, mediaType, videoID, "", false)
+			noMeta.Store(!ok)
 			if !strings.HasPrefix(d.ImdbID, "tt") {
 				return ""
 			}
@@ -164,6 +168,7 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 		}
 	}
 	results := make([][]Subtitle, len(usable))
+	down := make([]bool, len(usable))
 
 	var wg sync.WaitGroup
 	for i, a := range usable {
@@ -178,11 +183,13 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 				if !a.SupportsResource("subtitles", mediaType, q.VideoID) {
 					return
 				}
-				for _, p := range q.paths() {
+				for _, p := range q.paths() { // the plain one is last
 					var resp struct {
 						Subtitles []Subtitle `json:"subtitles"`
 					}
-					if GetJSON(Resource(base, p), &resp) != nil {
+					err := GetJSON(Resource(base, p), &resp)
+					down[i] = unreachable(err)
+					if err != nil {
 						continue
 					}
 					found = append(found, resp.Subtitles...)
@@ -220,13 +227,20 @@ func GetSubtitles(addons []Addon, q SubsQuery, lang string) []Subtitle {
 
 	SortSubtitles(out, lang)
 
+	failed := 0
+	for _, d := range down {
+		if d {
+			failed++
+		}
+	}
+
 	// Empty results aren't cached. "None found" is usually a broken addon or
 	// one you haven't added yet, and caching it means fixing the addon
 	// appears to change nothing for the next ten minutes.
-	if len(out) > 0 {
+	if len(out) > 0 && failed == 0 && !noMeta.Load() {
 		CacheSubs.Set(key, out)
 	}
-	return out
+	return out, failed
 }
 
 // PreferredLangs splits the subtitle language setting into canonical names.

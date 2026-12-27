@@ -101,11 +101,18 @@ func (s *favsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 		case "d":
 			if i := s.list.Selected(); i >= 0 {
-				name := s.favs[i].Name
-				libraryPush(s.favs[i], false)
-				store.RemoveFav(s.favs[i])
-				s.rebuild()
-				return s, toast("removed " + name)
+				f := s.favs[i]
+				remove := func() tea.Cmd {
+					libraryPush(f, false)
+					store.RemoveFav(f)
+					s.rebuild()
+					return toast("removed " + f.Name)
+				}
+				if account.Current().Key != "" && f.Season == 0 {
+					// A held d would empty the account's Library.
+					return s, push(newDestructive("remove favourite", "remove "+f.Name+" from favourites? (on stremio too)", "remove", remove))
+				}
+				return s, remove()
 			}
 		case "esc", "backspace":
 			return s, pop()
@@ -241,8 +248,8 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				}
 				sh := s.shows[i]
 				question := "remove " + sh.Name + "?"
-				if sh.Episodes > 0 {
-					question = fmt.Sprintf("remove %s and all %d of its entries?", sh.Name, sh.Episodes)
+				if sh.Type != "movie" && sh.Episodes > 0 { // ticks from the account go too, which Episodes doesn't count
+					question = "remove " + sh.Name + " and everything watched of it?"
 				}
 				return s, s.remove("remove title", question, true,
 					func() tea.Cmd {
@@ -272,12 +279,13 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				s.rebuild()
 				return toast("history cleared")
 			}
+			question := "clear the entire watch history? favourites stay."
 			if !accountOn() {
-				return s, push(newDestructive("clear history", "clear the entire watch history?", "clear", clear))
+				return s, push(newDestructive("clear history", question, "clear", clear))
 			}
-			return s, push(newPick("clear history", "clear the entire watch history?",
+			return s, push(newPick("clear history", question,
 				pickOption{label: "on this device", do: clear},
-				pickOption{label: "on this device and your stremio account", wait: accountWait, do: func() tea.Cmd {
+				pickOption{label: "on this device and on stremio for " + account.Current().Label(), wait: accountWait, do: func() tea.Cmd {
 					writing.Add(1)
 					return tea.Batch(clear(), func() tea.Msg {
 						defer writing.Add(-1)
@@ -304,7 +312,8 @@ const accountWait = 5 * time.Second
 func accountOn() bool { return account.Current().Key != "" && !account.Expired() }
 
 // remove deletes from history here, and on the account as the setting says.
-// confirm asks first even when there is no account to ask about.
+// confirm asks first even when it stays on this device: what goes from the
+// account always asks, or a held d would empty it.
 func (s *historyScreen) remove(title, question string, confirm bool, local func() tea.Cmd, remote func()) tea.Cmd {
 	both := func() tea.Cmd { remote(); return local() }
 	mode := ctx.cfg.AccountDeletes
@@ -315,10 +324,7 @@ func (s *historyScreen) remove(title, question string, confirm bool, local func(
 		}
 		return local()
 	case mode == "always":
-		if confirm {
-			return push(newDestructive(title, question+" (on stremio too)", "remove", both))
-		}
-		return both()
+		return push(newDestructive(title, question+" (on stremio too)", "remove", both))
 	}
 	return push(newPick(title, question,
 		pickOption{label: "on this device", do: local},

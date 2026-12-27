@@ -22,6 +22,7 @@ type savedMark struct {
 	IsAll bool     `json:"all,omitempty"`
 	Exact bool     `json:"exact,omitempty"`
 	Op    int      `json:"op,omitempty"`
+	Made  int64    `json:"made,omitempty"` // ms
 	List  int      `json:"list,omitempty"` // T.Videos is Lists[List-1]
 }
 
@@ -79,6 +80,9 @@ func savePending() {
 	q := savedQueue{Acc: Current().Tag(), Marks: make([]savedMark, len(all))}
 	for i, m := range all {
 		s := savedMark{T: m.t, IDs: m.ids, On: m.on, IsAll: m.isAll, Exact: m.exact, Op: m.op}
+		if !m.made.IsZero() {
+			s.Made = m.made.UnixMilli()
+		}
 		s.List, s.T.Videos = q.addList(m.t.Videos), nil
 		q.Marks[i] = s
 	}
@@ -154,13 +158,19 @@ func takePending() bool {
 		return false
 	}
 	unreadMarks = false
-	addPending(b)
+	// When marks saved without a time, by an older version, were made at the
+	// latest.
+	var at time.Time
+	if fi, err := os.Stat(pendingFile()); err == nil {
+		at = fi.ModTime()
+	}
+	addPending(b, at)
 	return true
 }
 
 // addPending puts the marks saved in b ahead of the ones made since. Callers
 // hold mu.
-func addPending(b []byte) {
+func addPending(b []byte, at time.Time) {
 	var q savedQueue
 	if json.Unmarshal(b, &q) != nil {
 		if json.Unmarshal(b, &q.Marks) != nil { // before the account was kept
@@ -184,7 +194,10 @@ func addPending(b []byte) {
 		if s.List > 0 && s.List <= len(lists) {
 			s.T.Videos = lists[s.List-1]
 		}
-		old[i] = mark{t: s.T, ids: s.IDs, on: s.On, isAll: s.IsAll, exact: s.Exact, op: s.Op}
+		old[i] = mark{t: s.T, ids: s.IDs, on: s.On, isAll: s.IsAll, exact: s.Exact, op: s.Op, made: at, old: true}
+		if s.Made > 0 {
+			old[i].made = time.UnixMilli(s.Made)
+		}
 	}
 	marks = append(old, marks...)
 }

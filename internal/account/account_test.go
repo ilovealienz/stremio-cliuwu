@@ -26,11 +26,18 @@ type fakeAPI struct {
 	items   map[string]json.RawMessage
 	calls   []string
 	puts    []map[string]any
-	errCode int    // answer datastore calls with this error
-	noMeta  bool   // datastoreMeta answers with an empty list
-	down    bool   // answer 503, as a proxy does when offline
-	busy    bool   // answer 429
-	broken  string // the title that always gets a 500
+	errCode int             // answer datastore calls with this error
+	noMeta  bool            // datastoreMeta answers with an empty list
+	lists   []string        // titles left out of datastoreMeta's answer
+	reads   []string        // titles left out of datastoreGet's
+	swap    json.RawMessage // answer reads with this item
+	nulls   bool            // read a title that isn't there as null
+	raw     string          // answer datastore calls with this
+	code    int             // and this status, if set
+	down    bool            // answer 503, as a proxy does when offline
+	busy    bool            // answer 429
+	noPut   bool            // answer 503 to what's sent
+	broken  string          // the title that always gets a 500
 	linkOK  bool
 	users   map[string]string // key: the user getUser answers with
 	onGet   func()            // runs once, as an item read is answered
@@ -38,6 +45,7 @@ type fakeAPI struct {
 	profiles map[string]*fakeProfile // by user id
 	keys     map[string]string       // key: the user it was made for
 	dead     []string                // keys signed out
+	gone     bool                    // users come without a list of profiles
 	mixup    string                  // open this user, whoever was asked for
 }
 
@@ -62,6 +70,9 @@ func (f *fakeAPI) addProfiles() {
 func (f *fakeAPI) profileUser(id string) map[string]any {
 	ps := map[string]any{}
 	for id, p := range f.profiles {
+		if f.gone {
+			break
+		}
 		ps[id] = map[string]any{"name": p.name, "hasPin": p.pin != "", "locked": p.locked}
 	}
 	u := map[string]any{"_id": id, "email": id + "@x.y", "premiumPrefs": map[string]any{"userProfiles": ps}}
@@ -96,11 +107,21 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.down:
 		w.WriteHeader(503)
 		return
+	case f.noPut && method == "datastorePut":
+		w.WriteHeader(503)
+		return
 	case f.busy:
 		w.WriteHeader(429)
 		return
 	case f.broken != "" && strings.Contains(string(body["ids"]), `"`+f.broken+`"`):
 		w.WriteHeader(500)
+		return
+	}
+	if f.raw != "" && strings.HasPrefix(method, "datastore") {
+		if f.code != 0 {
+			w.WriteHeader(f.code)
+		}
+		fmt.Fprint(w, f.raw)
 		return
 	}
 	if f.errCode != 0 && strings.HasPrefix(method, "datastore") {
@@ -173,9 +194,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.Unmarshal(body["ids"], &ids)
 		out := []json.RawMessage{}
 		for _, id := range ids {
-			if it, ok := items[id]; ok {
+			if it, ok := items[id]; ok && !slices.Contains(f.reads, id) {
 				out = append(out, it)
+			} else if f.nulls {
+				out = append(out, json.RawMessage("null"))
 			}
+		}
+		if f.swap != nil {
+			out = []json.RawMessage{f.swap}
 		}
 		if g := f.onGet; g != nil {
 			f.onGet = nil
@@ -187,6 +213,9 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for id, it := range items {
 			if f.noMeta {
 				break
+			}
+			if slices.Contains(f.lists, id) {
+				continue
 			}
 			var m struct {
 				MTime time.Time `json:"_mtime"`
@@ -232,25 +261,53 @@ var setClock sync.Once
 
 func advance(d time.Duration) { clock.Add(int64(d)) }
 
+// answer is what the one test server answers with. Sign outs and pushes outlive
+// their test, so the address never changes.
+var answer atomic.Pointer[http.Handler]
+
+func serve(h http.Handler) { answer.Store(&h) }
+
+func startServer() *httptest.Server {
+	serve(http.NotFoundHandler())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(*answer.Load()).ServeHTTP(w, r)
+	}))
+	apiURL, linkURL = srv.URL+"/api/", srv.URL+"/link/"
+	return srv
+}
+
+// leftover reports whether the last test still has a push or sign out running.
+func leftover() bool {
+	if busy.Load() {
+		return true
+	}
+	buf := make([]byte, 1<<20)
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, "created by stremio-cliuwu/internal/account.") && !strings.Contains(g, "account.worker(") {
+			return true
+		}
+	}
+	return false
+}
+
 func setup(t testing.TB) *fakeAPI {
 	t.Helper()
 	f := &fakeAPI{items: map[string]json.RawMessage{}}
-	srv := httptest.NewServer(f)
-	t.Cleanup(srv.Close)
-	// The worker outlives a test: let the last one's push finish before
-	// swapping the server under it.
-	for busy.Load() {
-		time.Sleep(time.Millisecond)
+	for end := time.Now().Add(20 * time.Second); leftover(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the last test is still running something")
+		}
 	}
-	apiURL, linkURL = srv.URL+"/api/", srv.URL+"/link/"
+	serve(f)
 	clock.Store(time.Date(2026, 12, 17, 6, 0, 0, 0, time.UTC).UnixNano())
 	setClock.Do(func() { now = func() time.Time { return time.Unix(0, clock.Load()).UTC() } })
 	mu.Lock()
-	plays, marks, lastErr = nil, nil, ""
+	plays, marks, lastErr, done = nil, nil, "", ""
 	unreadMarks = false
 	mu.Unlock()
 	expired.Store(false)
 	forgetSeen(true)
+	met.Clear()
 	cur.Store(&Session{Key: "k"})
 	t.Cleanup(func() { cur.Store(nil) })
 	return f
@@ -632,6 +689,10 @@ func TestNothingPilesUp(t *testing.T) {
 	if np > 1 {
 		t.Errorf("%d plays kept", np)
 	}
+	stremio.HTTPClient.CloseIdleConnections() // a second one can be open, and stay
+	for i := 0; i < 100 && runtime.NumGoroutine() > base+2; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := runtime.NumGoroutine(); n > base+2 {
 		t.Errorf("%d goroutines, was %d", n, base)
 	}
@@ -767,6 +828,31 @@ func TestRetriesGiveUp(t *testing.T) {
 	defer f.mu.Unlock()
 	if want := 2 * (len(retryIn) + 1); len(f.calls) != want {
 		t.Errorf("%d calls, want %d", len(f.calls), want)
+	}
+}
+
+// Tries that Stremio didn't answer don't count as turned down: the first no
+// after it was down a while would drop a delete.
+func TestOutageDoesNotUseUpTries(t *testing.T) {
+	f := setup(t)
+	f.items["tt1"] = accItem("tt1", "series", iso(now().Add(-time.Hour)), `{"timeOffset":600000,"duration":1500000}`)
+	f.set(func() { f.raw, f.code = "down", 503 })
+	Wipe(show())
+	for range len(retryIn) + 2 {
+		Flush(2 * time.Second)
+		advance(retryIn[len(retryIn)-1])
+	}
+	f.set(func() { f.raw, f.code = "", 0 })
+	f.fail(2)
+	Flush(2 * time.Second)
+	if n := Waiting(); n != 1 {
+		t.Fatalf("%d waiting after the first no", n)
+	}
+	f.fail(0)
+	advance(retryIn[len(retryIn)-1])
+	Flush(2 * time.Second)
+	if n := f.putCount(); n != 1 || Waiting() != 0 {
+		t.Errorf("%d writes, %d waiting", n, Waiting())
 	}
 }
 
@@ -1036,6 +1122,10 @@ func TestWipeAll(t *testing.T) {
 		f.items[fmt.Sprintf("tt%d", i)] = item(fmt.Sprintf("tt%d", i), "series", true)
 	}
 	f.items["clean"] = item("clean", "movie", false)
+	// Stremio answers "" for a title never watched, and unticking leaves the bits all off.
+	for id, w := range map[string]string{"never": "", "unticked": encodeWatched(make([]bool, 9), []string{"a"})} {
+		f.items[id] = json.RawMessage(strings.Replace(string(item(id, "series", false)), "null", `"`+w+`"`, 1))
+	}
 	f.items["file"] = item("file", "other", true)
 	if err := WipeAll(); err != nil {
 		t.Fatal(err)

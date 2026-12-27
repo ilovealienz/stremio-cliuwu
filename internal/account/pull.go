@@ -1,6 +1,7 @@
 package account
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -30,6 +31,8 @@ var (
 	passed   map[string]bool  // ids in seen that no addon claimed
 	pulled   bool             // seen is from a whole pull since signing in
 	unread   map[string]bool  // ids sent on top of another device's change, not read yet
+	stampNo  int64            // the last sync's number, which history and favourites have too
+	unsynced bool             // seen changed since
 )
 
 func seenFile() string { return filepath.Join(store.ProfileState(), "account-sync.json") }
@@ -41,6 +44,7 @@ type syncState struct {
 
 	Passed []string `json:"passed"`
 	Unread []string `json:"unread,omitempty"`
+	Stamp  int64    `json:"stamp,omitempty"`
 }
 
 func loadSeen() {
@@ -51,7 +55,7 @@ func loadSeen() {
 	if b, err := store.ReadFile(seenFile()); err == nil {
 		json.Unmarshal(b, &st)
 	}
-	seen, pulled = st.Seen, st.Pulled
+	seen, pulled, stampNo = st.Seen, st.Pulled, st.Stamp
 	if seen == nil {
 		seen = map[string]int64{}
 	}
@@ -77,7 +81,7 @@ func loadSeen() {
 }
 
 func saveSeen() error {
-	st := syncState{Seen: seen, Pulled: pulled, Passed: []string{}}
+	st := syncState{Seen: seen, Pulled: pulled, Passed: []string{}, Stamp: stampNo}
 	for id := range passed {
 		st.Passed = append(st.Passed, id)
 	}
@@ -114,12 +118,13 @@ func sent(items, was []json.RawMessage) {
 	seenMu.Lock()
 	defer seenMu.Unlock()
 	loadSeen()
+	unsynced = true
 	for _, raw := range was {
 		var h itemHead
-		if json.Unmarshal(raw, &h) != nil {
+		if json.Unmarshal(raw, &h) != nil || h.ID == "" {
 			continue
 		}
-		if t, err := time.Parse(time.RFC3339, h.MTime); err == nil && seen[h.ID] != t.UnixMilli() {
+		if t, err := time.Parse(time.RFC3339, h.MTime); err != nil || seen[h.ID] != t.UnixMilli() {
 			unread[h.ID] = true
 		}
 	}
@@ -142,15 +147,123 @@ func sent(items, was []json.RawMessage) {
 	}
 }
 
+// readLost has what is missing here read again, when history or favourites
+// were lost, damaged or put back from a backup since the last sync. Without
+// it they would stay empty: the account hasn't changed. Callers hold seenMu.
+func readLost() error {
+	h, f := store.Stamps()
+	if h >= stampNo && f >= stampNo {
+		return nil
+	}
+	// Kept as known, only out of date: an answer without one is still wrong.
+	if h < stampNo && store.Synced() {
+		for id := range seen {
+			seen[id] = 1
+		}
+	}
+	if f < stampNo {
+		for id := range lib {
+			seen[id] = 1
+			delete(lib, id)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	stampNo = 0
+	if err := saveSeen(); err != nil {
+		return err
+	}
+	return store.Stamp(0)
+}
+
 // errMissing is an item the account had at the last sync and didn't answer
 // with now. It never loses items, so writing a new one would drop its ticks.
 var errMissing = errors.New("the account didn't answer with a title it has")
 
-func known(id string) bool {
+var errEmpty = errors.New("the account answered with an empty library")
+
+// listRows is metaRows, but an empty list from an account that had titles is
+// a bad answer.
+func listRows(key string) (map[string]int64, error) {
+	rows, err := metaRows(key)
+	if err != nil || len(rows) > 0 {
+		return rows, err
+	}
 	seenMu.Lock()
 	defer seenMu.Unlock()
 	loadSeen()
-	return seen[id] != 0
+	if len(seen) > 0 {
+		return nil, errEmpty
+	}
+	return rows, nil
+}
+
+// checkNew makes sure the account really has no item for id before a new one
+// is written, or a delete is dropped as having nothing to delete: its list has
+// to say so too.
+func checkNew(key, id string) error {
+	if hasTitle(key, id) {
+		return errMissing
+	}
+	rows, err := listRows(key)
+	if err != nil {
+		return err
+	}
+	if _, has := rows[id]; has {
+		return errMissing
+	}
+	return nil
+}
+
+var errOld = errors.New("the account answered with an old copy of a title")
+
+// checkOld turns down a copy of id from before the last sync, as what was sent
+// since would go missing from it. Another device whose clock is behind can
+// really put an older time on it: then the account's list has that time too.
+func checkOld(key, id string, raw []byte) error {
+	if !olderThan(raw, seenAt(id)) {
+		return nil
+	}
+	rows, err := listRows(key)
+	if err == nil && oldCopy(id, raw, rows) {
+		err = errOld
+	}
+	return err
+}
+
+// oldCopy reports a copy from before the time the account's list has for id, or,
+// left out there, from before the last sync.
+func oldCopy(id string, raw []byte, rows map[string]int64) bool {
+	return olderThan(raw, cmp.Or(rows[id], seenAt(id)))
+}
+
+// olderThan reports an item last changed before ms.
+func olderThan(raw []byte, ms int64) bool {
+	var h itemHead
+	json.Unmarshal(raw, &h)
+	t, err := time.Parse(time.RFC3339, h.MTime)
+	return err == nil && t.UnixMilli() < ms
+}
+
+func known(id string) bool { return seenAt(id) != 0 }
+
+// met has "key id" of titles read before a change to them, which count as seen
+// only once one has gone up.
+var met sync.Map
+
+// hasTitle reports a title the account is known to have.
+func hasTitle(key, id string) bool {
+	_, ok := met.Load(key + " " + id)
+	return ok || known(id)
+}
+
+// seenAt is the item's _mtime in ms when last read or sent, 0 for never.
+func seenAt(id string) int64 {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	return seen[id]
 }
 
 // favsOf lists the favourites kept here for the account's id. An anime played
@@ -236,7 +349,7 @@ func pull(force bool) (int, error) {
 		return 0, nil
 	}
 
-	rows, err := metaRows(key)
+	rows, err := listRows(key)
 	if err != nil {
 		return 0, pullErr(key, err)
 	}
@@ -245,25 +358,25 @@ func pull(force bool) (int, error) {
 	}
 	seenMu.Lock()
 	loadSeen()
-	if len(rows) == 0 && len(seen) > 0 {
-		// The account never loses items: an empty list is a bad answer.
+	if err := readLost(); err != nil {
+		seen = nil
 		seenMu.Unlock()
 		swapMu.RUnlock()
-		return 0, errors.New("the account answered with an empty library")
+		return 0, err
 	}
 	if !store.Synced() {
 		// An older version saved history since. Titles deleted there stay
 		// deleted; the rest are read again.
 		for id := range seen {
 			if store.Has(id) {
-				delete(seen, id)
+				seen[id] = 1 // still known, or a cut short list would let a new item replace it
 			}
 		}
 	}
 	var ids []string
 	was := map[string]int64{}
 	for id, ms := range rows {
-		if seen[id] != ms || unread[id] {
+		if ms != 0 && (seen[id] != ms || unread[id]) {
 			ids = append(ids, id)
 			was[id] = seen[id]
 		}
@@ -271,6 +384,7 @@ func pull(force bool) (int, error) {
 	seenMu.Unlock()
 	swapMu.RUnlock()
 	slices.Sort(ids)
+	read := len(ids) > 0
 
 	n := 0
 	noFiles := map[string]int{} // addon: file lists in a row that failed to load
@@ -290,7 +404,8 @@ func pull(force bool) (int, error) {
 		none := map[string]bool{}    // no addon claims it
 		for _, raw := range raws {
 			r, ok := toRemote(raw)
-			if r.ID != "" && !pending(r.ID) {
+			// One older than the list says is an old copy: read again next time.
+			if r.ID != "" && r.At != 0 && r.At >= rows[r.ID]/1000 && !pending(r.ID) {
 				got[r.ID] = true
 				none[r.ID] = !Syncable(r.ID) && r.Base == ""
 			}
@@ -382,6 +497,9 @@ func pull(force bool) (int, error) {
 		})
 		favs, err := store.SyncFavs(add, drop)
 		if n += favs; err != nil {
+			seenMu.Lock()
+			seen = nil // back to what the file has: these are still to be read
+			seenMu.Unlock()
 			swapMu.RUnlock()
 			return n, err
 		}
@@ -398,6 +516,7 @@ func pull(force bool) (int, error) {
 		return n, nil
 	}
 	defer swapMu.RUnlock()
+	store.Settle(func(id string) int64 { return rows[id] / 1000 })
 	// Saved before what was read is: a kill in between would leave these
 	// titles marked as read but not in history.
 	if err := store.SaveSynced(); err != nil {
@@ -406,15 +525,17 @@ func pull(force bool) (int, error) {
 
 	seenMu.Lock()
 	defer seenMu.Unlock()
-	for id := range seen {
-		if _, ok := rows[id]; !ok {
-			delete(seen, id)
-			delete(lib, id)
-			delete(passed, id)
-			delete(unread, id)
-		}
-	}
+	// A title not in rows stays in seen: the account never loses items, so the
+	// list was cut short, and forgetting it would let a new item replace it.
 	pulled = true
+	if unsynced || read || stampNo == 0 {
+		h, f := store.Stamps()
+		at := max(t.Unix(), stampNo+1, h+1, f+1)
+		if err := store.Stamp(at); err != nil {
+			return n, err
+		}
+		stampNo, unsynced = at, false
+	}
 	return n, saveSeen()
 }
 
@@ -538,6 +659,7 @@ func episodeOf(show, video string) (season, episode int, ok bool) {
 // list is known.
 // A title the account has twice keeps an episode watched if either has it.
 func ApplyBits(id string, videos []stremio.Video) {
+	noteOrder(id, videos)
 	if strings.HasPrefix(id, "kitsu:") {
 		// Watched on another device, it came in under its imdb id.
 		if i := slices.IndexFunc(videos, func(v stremio.Video) bool { return imdbOf(v.ID) != "" }); i >= 0 {
@@ -603,7 +725,7 @@ func AddonsChanged() {
 	defer seenMu.Unlock()
 	loadSeen()
 	for id := range passed {
-		delete(seen, id)
+		seen[id] = 1
 	}
 	clear(passed)
 }

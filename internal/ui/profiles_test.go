@@ -24,6 +24,9 @@ type profileAPI struct {
 	next   http.RoundTripper
 	broken bool // profiles won't open
 	locked bool // the last is over the plan's limit
+
+	newPIN string         // deez has been given this one
+	drops  map[string]int // how many calls of each method fail
 }
 
 func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -60,6 +63,9 @@ func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case p == "login":
 		f.keys["pw"] = "main"
 		reply(map[string]any{"authKey": "pw", "user": user("main")})
+	case f.drops[p] > 0:
+		f.drops[p]--
+		rec.WriteHeader(503)
 	case who == "":
 		fail(1, "Session does not exist")
 	case p == "getUser":
@@ -71,7 +77,7 @@ func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		switch {
 		case f.broken:
 			fail(0, "Database error #1")
-		case b.ProfileID == "kid" && b.Pin != "1234":
+		case b.ProfileID == "kid" && b.Pin != "1234", b.ProfileID == "deez" && b.Pin != f.newPIN:
 			fail(54, "Incorrect PIN.")
 		default:
 			f.n++
@@ -305,6 +311,45 @@ func TestSwitchRefused(t *testing.T) {
 	if account.Current().ID != "deez" {
 		t.Error("switched during a sync")
 	}
+}
+
+// A profile given a PIN elsewhere since the list was read asks for it.
+func TestPINAddedElsewhere(t *testing.T) {
+	r, f := profileApp(t)
+	r.keys("c")
+	r.row("sign in")
+	r.waitView("AB12")
+	r.password()
+	f.mu.Lock()
+	f.newPIN = "42"
+	f.mu.Unlock()
+	r.pickProfile(1)
+	r.waitView("type the pin for deez")
+	r.keys("4", "enter")
+	r.waitView("wrong pin")
+	f.mu.Lock()
+	f.newPIN = "4"
+	f.mu.Unlock()
+	r.pickProfile(1)
+	r.waitView("type the pin for deez")
+	r.keys("4", "enter")
+	r.waitView("watching as deez")
+}
+
+// A dropped connection as the code is approved doesn't skip the list, and one
+// as the history is read says so.
+func TestSignInWithDrops(t *testing.T) {
+	r, f := profileApp(t)
+	f.drops = map[string]int{"getUser": 1, "datastoreMeta": 1}
+	r.keys("c")
+	r.row("sign in")
+	r.waitView("who's watching?")
+	r.waitView("deez")
+	r.pickProfile(1)
+	r.waitView("couldn't read your stremio history")
+	r.row("sync now")
+	r.waitView("synced")
+	onlyFilm(t, "deez")
 }
 
 // Leaving the list gives up the sign-in, and ends a password's key.

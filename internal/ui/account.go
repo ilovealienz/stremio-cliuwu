@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -54,6 +55,12 @@ type signedInMsg struct {
 
 // How often to ask whether the code has been approved.
 const linkPoll = 3 * time.Second
+
+// How often, and how far apart, to ask again who a new key belongs to.
+const (
+	whoTries = 3
+	whoWait  = time.Second
+)
 
 // maxRenew caps fresh codes on an unattended screen, so it stops polling.
 const maxRenew = 1
@@ -159,6 +166,10 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		key := m.key
 		return s, tea.Batch(s.busy.start("signing in…"), func() tea.Msg {
 			sess, err := account.Who(key)
+			for i := 0; i < whoTries && err != nil && !errors.Is(err, account.ErrSession); i++ {
+				time.Sleep(whoWait) // without an answer there are no profiles to pick from
+				sess, err = account.Who(key)
+			}
 			if err != nil {
 				sess.Key = key // it works either way; don't make them approve again
 			}
@@ -327,8 +338,11 @@ type uploadAskMsg struct {
 func firstSync() tea.Cmd {
 	return func() tea.Msg {
 		had := len(store.LocalTitles()) > 0
-		account.PullNow()
+		_, err := account.PullNow()
 		if !had { // all of it came from the account
+			if err != nil && !errors.Is(err, account.ErrSession) { // which says so itself
+				return tea.BatchMsg{func() tea.Msg { return pulledMsg{} }, toastErr("couldn't read your stremio history: " + err.Error())}
+			}
 			return pulledMsg{}
 		}
 		key := account.Current().Key
@@ -393,14 +407,19 @@ func startSync() tea.Cmd {
 	}
 	addons := ctx.addons
 	return func() tea.Msg {
-		in, out, err := syncNow(addons)
+		in, out, err := syncNow(addons, false)
 		return syncedMsg{in, out, err}
 	}
 }
 
-func syncNow(addons []stremio.Addon) (in, out int, err error) {
+// syncNow syncs now. own leaves out what was watched signed out, which may be
+// someone else's, or not wanted on the account.
+func syncNow(addons []stremio.Addon, own bool) (in, out int, err error) {
 	account.Identify(true) // before the titles are read, as it can change their tags
-	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return !account.Handles(l.Type, l.ID) })
+	tag := account.Current().Tag()
+	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
+		return !account.Handles(l.Type, l.ID) || own && l.Acc != tag
+	})
 	return account.SyncNow(titles, episodesFrom(addons))
 }
 
@@ -439,7 +458,7 @@ func signOut() tea.Cmd {
 			writing.Add(1)
 			return tea.Batch(toast("syncing before removing…"), func() tea.Msg {
 				defer writing.Add(-1)
-				_, _, err := syncNow(addons)
+				_, _, err := syncNow(addons, true)
 				if err != nil || account.Waiting() > 0 {
 					return toastMsg{text: "couldn't sync, so nothing was removed and you're still signed in", isErr: true}
 				}

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,6 +60,9 @@ func do(req *http.Request, out any) error {
 		}
 		return fmt.Errorf("stremio: %w", err)
 	}
+	if r.StatusCode >= 500 || r.StatusCode == http.StatusTooManyRequests {
+		return &stremio.HTTPError{Code: r.StatusCode} // down, whatever the message says
+	}
 	if env.Error != nil {
 		if env.Error.Code == 1 {
 			return ErrSession
@@ -68,11 +72,20 @@ func do(req *http.Request, out any) error {
 	if r.StatusCode >= 400 {
 		return &stremio.HTTPError{Code: r.StatusCode}
 	}
-	if out == nil || len(env.Result) == 0 {
+	if out == nil {
 		return nil
 	}
-	return json.Unmarshal(env.Result, out)
+	// Taken as empty, it would look like an account without the title asked for.
+	if len(env.Result) == 0 || string(env.Result) == "null" {
+		return errNoResult
+	}
+	if json.Unmarshal(env.Result, out) != nil {
+		return errors.New("stremio: the answer makes no sense")
+	}
+	return nil
 }
+
+var errNoResult = errors.New("stremio: no result in the answer")
 
 func post(method string, body, out any) error {
 	b, err := json.Marshal(body)
@@ -218,6 +231,9 @@ func getItem(key, id string) ([]byte, error) {
 			return it, nil
 		}
 	}
+	if slices.ContainsFunc(items, func(it json.RawMessage) bool { return string(it) != "null" }) {
+		return nil, errMissing // not the one asked for
+	}
 	return nil, nil
 }
 
@@ -229,7 +245,7 @@ func putItem(key string, item, was json.RawMessage) error {
 const batch = 100
 
 // metaRows is every item on the account, by id, with when it last changed
-// in milliseconds.
+// in milliseconds, 0 if it doesn't say.
 func metaRows(key string) (map[string]int64, error) {
 	var rows [][2]json.RawMessage
 	if err := post("datastoreMeta", map[string]any{"authKey": key, "collection": "libraryItem"}, &rows); err != nil {
@@ -239,10 +255,11 @@ func metaRows(key string) (map[string]int64, error) {
 	for _, r := range rows {
 		var id string
 		var ms int64
-		if json.Unmarshal(r[0], &id) == nil && id != "" {
-			json.Unmarshal(r[1], &ms)
-			out[id] = ms
+		if json.Unmarshal(r[0], &id) != nil || id == "" {
+			return nil, errors.New("stremio: a title in the list has no id")
 		}
+		json.Unmarshal(r[1], &ms)
+		out[id] = ms
 	}
 	return out, nil
 }
@@ -257,9 +274,15 @@ func getItems(key string, ids []string) ([]json.RawMessage, error) {
 
 // putItems sends items, made from was, the account's copies as just read.
 func putItems(key string, items, was []json.RawMessage) error {
+	var res struct {
+		Success bool `json:"success"`
+	}
 	err := post("datastorePut", map[string]any{
 		"authKey": key, "collection": "libraryItem", "changes": items,
-	}, nil)
+	}, &res)
+	if err == nil && !res.Success {
+		err = errors.New("stremio: the change wasn't saved")
+	}
 	if err == nil && holdKey(key) {
 		sent(items, was)
 		swapMu.RUnlock()

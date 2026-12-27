@@ -2,6 +2,7 @@ package account
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -123,7 +124,7 @@ func TestUploadKeepsNewerOfSynced(t *testing.T) {
 	f.items["tt1"] = accItem("tt1", "series", at, `{"watched":"`+encodeWatched([]bool{false, false, true, false, false, false}, ids)+
 		`","video_id":"`+ids[3]+`","timeOffset":600000,"duration":1440000,"lastWatched":"`+at+`"}`)
 	l := []store.Local{{ID: "tt1", Name: "S", Type: "series", At: 2000, Watched: [][2]int{{1, 1}}, WatchedAt: []int64{2000},
-		Season: 1, Episode: 2, Pos: 100, Dur: 1440, Acc: Current().Tag()}}
+		Season: 1, Episode: 2, Pos: 100, Dur: 1440, Acc: Current().Tag(), Synced: true}}
 	n := f.putCount()
 	Upload(l, func(store.Local) []stremio.Video { return tr.Videos })
 	if f.putCount() != n {
@@ -159,5 +160,33 @@ func TestUntickSurvivesSignInAgain(t *testing.T) {
 	w, _ := decodeWatched(state(it)["watched"].(string), episodeIDs(tr.Videos))
 	if w[0] {
 		t.Errorf("unticked episode came back: %v", w)
+	}
+}
+
+// Watched before signing in, and in the account's Library: having pulled it
+// as a favourite doesn't make the tick from here one the account has.
+func TestUploadTicksOfPulledFavourite(t *testing.T) {
+	f := setup(t)
+	id := "tt7001"
+	store.SetOwner("")
+	store.ClearShow(id)
+	store.SetWatchedByEpisode(store.HistoryEntry{ID: id, Name: "F", Type: "movie", Source: "movie", VideoID: id}, true)
+	store.SetOwner(Current().Tag())
+	t.Cleanup(func() { store.SetOwner("") })
+	f.items[id] = accItem(id, "movie", iso(time.Now().Add(time.Minute)), `{}`)
+	if _, err := PullNow(); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(store.LocalTitles(), func(l store.Local) bool { return l.ID == id && l.Fav })
+	if i < 0 {
+		t.Fatal("the favourite wasn't pulled")
+	}
+	if n, err := Upload(store.LocalTitles()[i:i+1], nil); n != 1 || err != nil {
+		t.Fatalf("Upload = %d, %v; want 1", n, err)
+	}
+	var m map[string]any
+	json.Unmarshal(f.items[id], &m)
+	if state(m)["timesWatched"] != 1.0 || m["removed"] != false {
+		t.Errorf("film = %v, want it watched and still in the Library", m)
 	}
 }

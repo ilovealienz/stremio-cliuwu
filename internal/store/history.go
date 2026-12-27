@@ -117,6 +117,7 @@ type recentEntry struct {
 	EpTitle string `json:"t,omitempty"`
 	Total   int    `json:"n,omitempty"` // episodes in that season
 	At      int64  `json:"at"`
+	Ticked  bool   `json:"k,omitempty"` // only here because it was ticked, never opened
 
 	// What follows this episode, recorded at play time.
 	//
@@ -146,6 +147,8 @@ type historyFile struct {
 	// drops this on saving, along with ticks not read yet. Renamed once, as
 	// titles pulled before next-up rows were saved without one.
 	Synced bool `json:"synced2,omitempty"`
+
+	Stamp int64 `json:"stamp,omitempty"` // see Stamp
 }
 
 // ── In-memory store ───────────────────────────────────────────────────────────
@@ -162,6 +165,7 @@ type historyStore struct {
 	data    historyFile
 
 	byVideo map[string]epRef
+	orders  map[string]bool // see NoteOrder
 	loaded  bool
 	dirty   bool
 	pending bool // a flush is already scheduled
@@ -187,7 +191,7 @@ func (h *historyStore) load() {
 		return
 	}
 	h.loaded = true
-	h.data = historyFile{Version: historyVer, Shows: map[string]*showState{}}
+	h.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Synced: true, Stamp: noFile}
 	h.byVideo = map[string]epRef{}
 
 	b, err := ReadFile(histFile())
@@ -242,6 +246,9 @@ func (h *historyStore) show(id string, m stremio.Meta) *showState {
 	if !ok {
 		sh = &showState{Eps: map[string]*epState{}, Acc: curOwner()}
 		h.data.Shows[id] = sh
+		if h.orders[id] {
+			sh.Also = []string{id}
+		}
 	} else if sh.Acc != "" && sh.Acc != curOwner() {
 		sh.Acc = mixed
 	}
@@ -457,6 +464,27 @@ func (h *historyStore) pushRecent(e HistoryEntry, now int64) {
 	h.trimRecent()
 }
 
+// pushTicked is pushRecent for an episode ticked by hand.
+func (h *historyStore) pushTicked(e HistoryEntry, now int64) {
+	opened := slices.ContainsFunc(h.data.Recent, func(r recentEntry) bool {
+		return r.ShowID == e.ID && r.Season == e.Season && r.Episode == e.Episode && !r.Ticked
+	})
+	h.pushRecent(e, now)
+	h.data.Recent[0].Ticked = !opened
+}
+
+// dropUnticked removes the rows ticks put in the list, once they're unticked.
+// Left there, continue watching offers an episode that was never opened.
+func (h *historyStore) dropUnticked(sh *showState, id string) {
+	h.data.Recent = slices.DeleteFunc(h.data.Recent, func(r recentEntry) bool {
+		if r.ShowID != id || !r.Ticked {
+			return false
+		}
+		st := sh.Eps[epKey(r.Season, r.Episode)]
+		return st == nil || !st.W
+	})
+}
+
 // UpdatePosition records playback progress. Called about once a second, so it
 // only mutates memory — the write is on a timer.
 func UpdatePosition(videoID string, pos, duration float64) {
@@ -524,7 +552,9 @@ func SetWatchedByEpisode(e HistoryEntry, watched bool) {
 	// case that mustn't flood the list — see SetSeasonWatched.
 	if watched {
 		sh.SeenAt = now
-		hist.pushRecent(e, now)
+		hist.pushTicked(e, now)
+	} else {
+		hist.dropUnticked(sh, e.ID)
 	}
 	hist.touch()
 }
@@ -591,12 +621,15 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 			}
 		}
 		sh.SeenAt = now
-		hist.pushRecent(HistoryEntry{
+		hist.pushTicked(HistoryEntry{
 			Name: show.Name, ID: show.ID, Type: show.Type,
 			Source: show.Source, Year: show.Year,
 			Season: season, Episode: last.Episode, VideoID: last.ID,
 			EpTitle: last.Title, EpisodeTotal: total,
 		}, now)
+	}
+	if !watched {
+		hist.dropUnticked(sh, show.ID)
 	}
 	hist.touch()
 }
@@ -773,7 +806,7 @@ func ClearAllHistory() {
 	defer hist.mu.Unlock()
 	hist.load()
 
-	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Cleared: time.Now().Unix()}
+	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Cleared: time.Now().Unix(), Stamp: hist.data.Stamp}
 	hist.byVideo = map[string]epRef{}
 	hist.touch()
 }

@@ -85,6 +85,9 @@ func forAccount(t Track) Track {
 	if strings.HasPrefix(t.ShowID, "tt") {
 		return t
 	}
+	if noteOrder(t.ShowID, t.Videos) || store.IsOrder(t.ShowID) { // its list may not have loaded
+		return t
+	}
 	tt := imdbOf(t.VideoID)
 	for i := 0; tt == "" && i < len(t.Videos); i++ {
 		tt = imdbOf(t.Videos[i].ID)
@@ -104,6 +107,27 @@ func forAccount(t Track) Track {
 	}
 	t.ShowID = tt
 	return t
+}
+
+// noteOrder reports an addon's title with episodes of several shows, and has
+// history remember it.
+func noteOrder(id string, videos []stremio.Video) bool {
+	if Syncable(id) {
+		return false
+	}
+	show := ""
+	for _, v := range videos {
+		tt := imdbOf(v.ID)
+		if show != "" && tt != "" && tt != show {
+			imdbMu.Lock()
+			imdbs[id] = ""
+			imdbMu.Unlock()
+			store.NoteOrder(id)
+			return true
+		}
+		show = cmp.Or(tt, show)
+	}
+	return false
 }
 
 func imdbOf(video string) string {
@@ -149,8 +173,10 @@ type play struct {
 	lastPos  float64
 	finished bool
 	final    bool // stopped: push and forget
+	gone     bool // deleted since
 	dirty    bool
 	due      bool
+	out      bool // being sent
 	sent     time.Time
 	tries    int
 	at       time.Time // not before this, after a failure
@@ -163,9 +189,20 @@ type mark struct {
 	isAll bool // no episode list to go by: the whole title
 	exact bool // t.ShowID is the account's id already
 	op    int
+	made  time.Time
+	old   bool // from the file: it may have gone up already
 	tries int
+	noes  int // tries turned down, not just unanswered
 	at    time.Time
 }
+
+// clears reports a mark that takes a whole title's history away.
+func (m mark) clears() bool {
+	return m.op == opWipe || m.isAll && (m.op == opForget || m.op == opMark && !m.on)
+}
+
+// takes reports a delete or an untick.
+func (m mark) takes() bool { return m.op == opWipe || m.op == opForget || m.op == opMark && !m.on }
 
 // What a mark does.
 const (
@@ -210,6 +247,10 @@ var (
 	now = time.Now
 )
 
+// writeMu is held from reading items to sending them back changed, or a change
+// made in between would be undone. It is taken before swapMu.
+var writeMu sync.Mutex
+
 func signedIn() bool { return Current().Key != "" && !expired.Load() }
 
 // Manual stops sync going on by itself: only SyncNow talks to the account.
@@ -249,10 +290,16 @@ func wake() {
 // switch to another file.
 func Progress(t Track, pos, dur float64, final bool) {
 	// Written so a NaN from the player fails too.
-	if !auto() || !(dur >= minLen) || math.IsInf(dur, 0) || !(pos > 0) {
+	if !(dur >= minLen) || math.IsInf(dur, 0) || !(pos > 0) {
 		return
 	}
 	pos = min(pos, dur)
+	if !auto() {
+		if final {
+			tickLater(t, pos, dur)
+		}
+		return
+	}
 	title := t.ShowID
 	if t = forAccount(t); !canSync(t) {
 		return
@@ -279,7 +326,7 @@ func Progress(t Track, pos, dur float64, final bool) {
 			if !q.final {
 				q.final, q.due = true, q.due || q.dirty
 			}
-			if q.due {
+			if q.due || q.out { // it may fail yet
 				kept = append(kept, q)
 			}
 		}
@@ -310,7 +357,11 @@ func Progress(t Track, pos, dur float64, final bool) {
 
 // Finished records that a file was watched to the end.
 func Finished(t Track, dur float64) {
-	if !auto() || dur < minLen {
+	if dur < minLen {
+		return
+	}
+	if !auto() {
+		tickLater(t, dur, dur)
 		return
 	}
 	if t = forAccount(t); !canSync(t) {
@@ -319,13 +370,45 @@ func Finished(t Track, dur float64) {
 	Progress(t, dur, dur, false)
 	mu.Lock()
 	done = t.ShowID + "\x00" + t.VideoID
+	found := false
 	for _, p := range plays {
 		if p.t.ShowID == t.ShowID && p.t.VideoID == t.VideoID && !p.final {
 			p.finished, p.final, p.due, p.dirty = true, true, true, true
+			found = true
 		}
 	}
 	mu.Unlock()
+	if !found && !auto() {
+		tickLater(t, dur, dur) // the sign-in ran out just now
+		return
+	}
 	wake()
+}
+
+// tickLater queues the tick of a file watched with Manual on or an expired
+// sign-in. Left to history alone, it would look older than a change to the
+// same title sent first, and never go up.
+func tickLater(t Track, pos, dur float64) {
+	if Current().Key == "" || !store.IsWatchedAt(pos, dur) {
+		return
+	}
+	title := t.ShowID
+	if t = forAccount(t); !canSync(t) {
+		return
+	}
+	store.NoteAlias(title, t.ShowID)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, m := range slices.Backward(marks) {
+		if m.op == opLibrary || m.t.ShowID != t.ShowID || !m.isAll && !slices.Contains(m.ids, t.VideoID) {
+			continue
+		}
+		if m.on {
+			return // the end, then closing mpv
+		}
+		break
+	}
+	keepTick(&play{t: t, pos: pos, dur: dur})
 }
 
 // Paused pushes progress now rather than at the next tick, as Stremio does.
@@ -414,11 +497,13 @@ func pending(id string) bool {
 func WipeAll() error {
 	key := Current().Key
 	if !signedIn() {
-		return nil
+		return ErrSession
 	}
 	if !pendingRead() {
 		return errPending
 	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	mu.Lock()
 	if Current().Key != key {
 		mu.Unlock()
@@ -426,9 +511,10 @@ func WipeAll() error {
 	}
 	// Ticks still waiting would come back after it.
 	marks = slices.DeleteFunc(marks, func(m mark) bool { return m.op != opLibrary })
+	plays = slices.DeleteFunc(plays, func(p *play) bool { return p.final })
 	savePending()
 	mu.Unlock()
-	rows, err := metaRows(key)
+	rows, err := listRows(key)
 	ids := make([]string, 0, len(rows))
 	for id := range rows {
 		ids = append(ids, id)
@@ -451,6 +537,9 @@ func wipeBatch(key string, ids []string) error {
 	if err != nil {
 		return err
 	}
+	if len(raws) < len(ids) {
+		return errMissing
+	}
 	at := now()
 	var out []json.RawMessage
 	for _, raw := range raws {
@@ -459,7 +548,7 @@ func wipeBatch(key string, ids []string) error {
 			continue
 		}
 		s := &it.st
-		if s.Watched == nil && s.TimeOffset == 0 && s.TimesWatched == 0 && s.FlaggedWatched == 0 {
+		if noTicks(deref(s.Watched)) && s.TimeOffset == 0 && s.TimesWatched == 0 && s.FlaggedWatched == 0 {
 			continue // nothing to clear
 		}
 		s.Watched = nil
@@ -475,9 +564,10 @@ func wipeBatch(key string, ids []string) error {
 	return putItems(key, out, raws)
 }
 
-// queue keeps marks with Manual on too, for the next SyncNow.
+// queue keeps marks with Manual on too, for the next SyncNow, and with an
+// expired sign-in, for a new one to the same account.
 func queue(m mark) {
-	if !signedIn() {
+	if Current().Key == "" {
 		return
 	}
 	title := m.t.ShowID
@@ -505,7 +595,15 @@ func queue(m mark) {
 		return
 	}
 	store.NoteAlias(title, m.t.ShowID)
+	m.made = now()
 	mu.Lock()
+	if m.takes() {
+		// A stop still to go up would bring it back.
+		plays = slices.DeleteFunc(plays, func(p *play) bool {
+			p.gone = p.final && p.t.ShowID == m.t.ShowID && (m.isAll || slices.Contains(m.ids, p.t.VideoID))
+			return p.gone
+		})
+	}
 	marks = append(marks, m)
 	savePending()
 	if !held() {
@@ -575,15 +673,36 @@ func worker() {
 
 // step sends one pending change. It reports whether there may be more.
 func step() bool {
+	more, err := sendOne()
+	if err != nil {
+		report(err)
+	}
+	return more
+}
+
+func sendOne() (more bool, failed error) {
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	key := Current().Key
 	if key == "" || expired.Load() {
 		mu.Lock()
+		if Current().Key != key {
+			mu.Unlock() // signed in just now
+			return true, nil
+		}
+		if key != "" {
+			for _, p := range plays {
+				if p.final {
+					keepTick(p)
+				}
+			}
+		}
 		plays = nil // marks wait for a sign-in to the same account
 		mu.Unlock()
-		return false
+		return false, nil
 	}
 	if held() || !pendingRead() {
-		return false
+		return false, nil
 	}
 
 	mu.Lock()
@@ -594,20 +713,26 @@ func step() bool {
 	)
 	if Current().Key != key {
 		mu.Unlock() // what waits now is another profile's
-		return true
+		return true, nil
 	}
 	t := now()
 	if t.Before(gather) {
 		mu.Unlock()
-		return false
+		return false, nil
 	}
 	// Marks go in order per title: one waiting to retry holds back the rest.
-	held := map[string]bool{}
+	held := map[string]time.Time{}
+	after := map[string]time.Time{} // when a delete or untick of the title goes
 	var rest []mark
 	for _, m := range marks {
 		id := m.t.ShowID
-		held[id] = held[id] || t.Before(m.at)
-		if held[id] || len(ms) > 0 && ms[0].t.ShowID != id {
+		if t.Before(m.at) && m.at.After(held[id]) {
+			held[id] = m.at
+		}
+		if m.takes() {
+			after[id] = held[id]
+		}
+		if !held[id].IsZero() || len(ms) > 0 && ms[0].t.ShowID != id {
 			rest = append(rest, m)
 			continue
 		}
@@ -616,9 +741,13 @@ func step() bool {
 	marks = rest
 	if ms == nil {
 		for _, q := range plays {
+			if at := after[q.t.ShowID]; at.After(q.at) {
+				q.at = at // or what waits would undo this
+			}
 			if q.due && !t.Before(q.at) {
 				took, p = q, *q
 				q.watched, q.finished, q.due, q.dirty = 0, false, false, false
+				q.out = true
 				q.sent = now()
 				break
 			}
@@ -634,19 +763,26 @@ func step() bool {
 	}
 	mu.Unlock()
 	if ms == nil && took == nil {
-		return false
+		return false, nil
 	}
 
 	// Read afresh each time: another device may have changed it since.
 	raw, err := getItem(key, show)
 	noAnswer := err != nil && !answered(err)
-	if err == nil && raw == nil && known(show) {
-		err = errMissing
+	switch {
+	case err != nil:
+	case raw == nil:
+		err = checkNew(key, show)
+	default:
+		met.Store(key+" "+show, true)
+		err = checkOld(key, show, raw)
 	}
 	var out []byte
 	if err == nil {
 		if ms != nil {
-			out, err = applyMarks(raw, ms, now())
+			if todo := undeleted(raw, ms); len(todo) > 0 {
+				out, err = applyMarks(raw, todo, now())
+			}
 		} else {
 			out, err = applyPlay(raw, p, now())
 		}
@@ -664,9 +800,12 @@ func step() bool {
 
 	mu.Lock()
 	flying = nil
+	if took != nil {
+		took.out = false
+	}
 	if Current().Key != key {
 		mu.Unlock() // signed out meanwhile: the file still has a mark not sent
-		return true
+		return true, nil
 	}
 	if err == nil {
 		lastErr = ""
@@ -684,7 +823,10 @@ func step() bool {
 	case again && ms != nil:
 		if answered(err) {
 			// Offline, they wait as long as it takes; turned down, they give up.
-			ms = slices.DeleteFunc(ms, func(m mark) bool { return m.tries >= len(retryIn) })
+			ms = slices.DeleteFunc(ms, func(m mark) bool { return m.noes >= len(retryIn) })
+			for i := range ms {
+				ms[i].noes++
+			}
 		}
 		if len(ms) == 0 {
 			break
@@ -724,6 +866,7 @@ func step() bool {
 		took.watched += p.watched
 		took.finished = took.finished || p.finished
 		took.dirty = true
+		took.due = took.due || took.final // the next file started meanwhile
 	}
 	if again && took != nil && p.final && took.tries < len(retryIn) {
 		took.at = now().Add(retryIn[took.tries])
@@ -732,9 +875,9 @@ func step() bool {
 		took.finished = took.finished || p.finished
 		took.due = true
 		time.AfterFunc(took.at.Sub(now()), wake)
-	} else if took != nil && p.final {
+	} else if took != nil && (p.final || took.final && !took.due) {
 		// A stopped file is done once it has gone up, or given up on.
-		if again {
+		if err != nil && !took.gone {
 			keepTick(took)
 		}
 		for i, q := range plays {
@@ -745,11 +888,7 @@ func step() bool {
 		}
 	}
 	mu.Unlock()
-
-	if err != nil {
-		report(err)
-	}
-	return true
+	return true, err
 }
 
 // keepTick leaves a finished file's watched mark to go up when its stop
@@ -835,9 +974,6 @@ func parseItem(raw []byte, t Track, at time.Time) (*item, error) {
 	if err := json.Unmarshal(raw, &it.raw); err != nil {
 		return nil, err
 	}
-	if it.raw == nil {
-		it.raw = map[string]json.RawMessage{} // "null"
-	}
 	if err := json.Unmarshal(raw, &it.head); err != nil {
 		return nil, err
 	}
@@ -846,16 +982,22 @@ func parseItem(raw []byte, t Track, at time.Time) (*item, error) {
 	h.ID, h.Name, h.Type = cmp.Or(h.ID, t.ShowID), cmp.Or(h.Name, t.Name), cmp.Or(h.Type, t.Type)
 	// Continue Watching shows the item's own poster, blank without one.
 	h.Poster = cmp.Or(h.Poster, posterOf(h.ID))
-	if s := it.raw["state"]; len(s) > 0 && string(s) != "null" {
-		if err := json.Unmarshal(s, &it.rawSt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(s, &it.st); err != nil {
-			return nil, err
-		}
+	s := it.raw["state"]
+	if len(s) == 0 || string(s) == "null" {
+		return nil, errHalf
+	}
+	if err := json.Unmarshal(s, &it.rawSt); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(s, &it.st); err != nil {
+		return nil, err
 	}
 	return it, nil
 }
+
+// errHalf is an item cut short: every one has a state, and filling in an
+// empty one would clear the title's ticks.
+var errHalf = errors.New("the account answered with half a title")
 
 // posterOf is the poster Stremio's own apps give a new item, "" if unknown.
 func posterOf(id string) string {
@@ -1038,6 +1180,46 @@ func applyPlay(raw []byte, p play, at time.Time) ([]byte, error) {
 		}
 	}
 	return it.encode(at)
+}
+
+// undeleted is what's left to do of ms: not a delete that is outdated, nor the
+// ticks from before a delete, outdated or not. It may have gone up with its
+// answer lost, and a tick sent after it would undo it.
+func undeleted(raw []byte, ms []mark) (out []mark) {
+	for _, m := range ms {
+		if m.clears() {
+			out = slices.DeleteFunc(out, func(o mark) bool { return o.op == opMark || o.op != opLibrary && m.op != opMark })
+		}
+		if !m.outdated(raw) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// outdated reports a delete that waited, such as offline, while another device
+// went on watching: what it would remove is newer than it. One read from the
+// file may have gone up long ago, if the file couldn't be written since or is
+// from a backup: any later change to the title, from here too, outdates it.
+func (m mark) outdated(raw []byte) bool {
+	if raw == nil || m.made.IsZero() {
+		return false
+	}
+	it, err := parseItem(raw, m.t, m.made)
+	if err == nil && m.old && m.clears() && unix(it.head.MTime) > m.made.Unix() {
+		return true
+	}
+	if m.op != opWipe && m.op != opForget {
+		return false
+	}
+	if err != nil || m.op == opForget && !m.isAll && !slices.Contains(m.ids, it.video()) {
+		return false
+	}
+	if t, err := time.Parse(time.RFC3339, it.head.MTime); err == nil && seenAt(it.head.ID) == t.UnixMilli() {
+		return false // as this device left it
+	}
+	t, err := time.Parse(time.RFC3339, deref(it.st.LastWatched))
+	return err == nil && t.After(m.made)
 }
 
 // applyMarks makes one title's changes in order, to go up as one. nil when

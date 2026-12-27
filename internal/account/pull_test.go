@@ -22,7 +22,9 @@ func TestMain(m *testing.M) {
 	for _, v := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "APPDATA"} {
 		os.Setenv(v, dir)
 	}
+	srv := startServer()
 	code := m.Run()
+	srv.Close()
 	os.RemoveAll(dir)
 	os.Exit(code)
 }
@@ -96,6 +98,7 @@ func TestPull(t *testing.T) {
 
 func TestNoPullWhilePlaying(t *testing.T) {
 	f := setup(t)
+	f.items["tt1"] = accItem("tt1", "series", iso(now().Add(-time.Hour)), `{}`)
 	Progress(show(), 10, 1000, false)
 	Pull(true)
 	if f.count("datastoreMeta") != 0 {
@@ -477,7 +480,7 @@ func TestManualSync(t *testing.T) {
 	runs++
 	id, old, other := fmt.Sprintf("tt66%d", runs), fmt.Sprintf("tt67%d", runs), fmt.Sprintf("tt68%d", runs)
 	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
-	f.items[old] = accItem(old, "movie", mt, `{"timeOffset":600000,"duration":5400000,"lastWatched":"`+mt+`"}`)
+	f.items[old] = accItem(old, "movie", mt, `{"timeOffset":600000,"duration":5400000,"lastWatched":"`+iso(now().Add(-time.Hour))+`"}`)
 	f.items[other] = accItem(other, "movie", mt, `{"timeOffset":700000,"duration":5400000,"lastWatched":"`+mt+`"}`)
 	movie := Track{ShowID: id, VideoID: id, Name: "Film", Type: "movie"}
 	Progress(movie, 600, 5400, true)
@@ -562,7 +565,7 @@ func TestAccountsKeptApart(t *testing.T) {
 	f.mu.Unlock()
 	ls := store.LocalTitles()
 	for i := range ls {
-		ls[i].MovieWatched = true // something worth sending
+		ls[i].MovieWatched, ls[i].Listed = true, false // something worth sending
 	}
 	Upload(ls, func(store.Local) []stremio.Video { return nil })
 	f.mu.Lock()
@@ -605,7 +608,7 @@ func TestManualPendingKept(t *testing.T) {
 	t.Cleanup(func() { SetManual(false) })
 	runs++
 	id := fmt.Sprintf("tt54%d", runs)
-	mt := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	mt := iso(now())
 	f.items[id] = accItem(id, "movie", mt, `{"timeOffset":600000,"duration":5400000}`)
 	Wipe(Track{ShowID: id, VideoID: id, Name: "Film", Type: "movie"})
 

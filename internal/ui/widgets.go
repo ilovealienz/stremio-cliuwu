@@ -271,7 +271,12 @@ type pickScreen struct {
 	title, message string
 	opts           []pickOption
 	opened         time.Time
+	early          time.Time // when a locked answer was last pressed
 }
+
+// freshPress is how long a key pressed too early must be let go for. A held
+// key repeats faster than this, even at first.
+const freshPress = 700 * time.Millisecond
 
 func newPick(title, message string, opts ...pickOption) *pickScreen {
 	return &pickScreen{title: title, message: message, opts: opts, opened: time.Now()}
@@ -313,7 +318,8 @@ func (s *pickScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		if i, err := strconv.Atoi(k); err == nil && i >= 1 && i <= len(s.opts) {
 			o := s.opts[i-1]
-			if s.left(o) > 0 {
+			if s.left(o) > 0 || o.wait > 0 && time.Since(s.early) < freshPress {
+				s.early = time.Now()
 				return s, nil
 			}
 			return s, tea.Sequence(pop(), o.do())
