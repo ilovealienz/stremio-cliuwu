@@ -10,7 +10,7 @@
   "folders=true lib \"\" \"flat.mkv\" /root/flat.mkv",
   "folders=false movie /root/(2010) Inception.mp4",
   "folders=false unnamed /root/Some Label.mkv",
-  "folders=false episode /root/05 Ep-Five.mkv",
+  "folders=false episode /root/Show- Name - Season 02 - 05 Ep-Five.mkv",
   "folders=false lib \"Pack Name\" \"Season 1/E01.mkv\" /root/E01.mkv",
   "folders=false lib \"\" \"Season 1/E01.mkv\" /root/E01.mkv",
   "folders=false lib \"Pack Name\" \"a//b:c.mkv\" /root/b-c.mkv",

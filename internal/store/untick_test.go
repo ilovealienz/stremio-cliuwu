@@ -15,7 +15,7 @@ func TestUntickLeavesContinueWatching(t *testing.T) {
 		return HistoryEntry{ID: "tt2", Name: "Show", Type: "series", Season: 1, Episode: n, VideoID: eps[n-1].ID}
 	}
 	tick := func(n int) func() { return func() { ToggleWatchedByEpisode(ep(n)) } }
-	season := func(on bool) func() { return func() { SetSeasonWatched(show, 1, eps, on) } }
+	season := func(on bool) func() { return func() { SetSeasonWatched(show, 1, eps, nil, on) } }
 	play := func() {
 		AddHistory(ep(1), 0)
 		UpdatePosition("tt2:1:1", 300, 1200)

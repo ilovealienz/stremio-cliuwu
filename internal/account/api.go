@@ -127,7 +127,8 @@ func NewLink() (Link, error) {
 	if !codeRe.MatchString(res.Code) || !strings.HasPrefix(res.Link, "https://") {
 		return Link{}, errors.New("stremio: bad link code")
 	}
-	return Link{Code: res.Code, URL: res.Link, Expires: time.Now().Add(linkLife - 10*time.Second)}, nil
+	at := time.Now().Round(0) // wall time, which goes on while the computer sleeps
+	return Link{Code: res.Code, URL: res.Link, Expires: at.Add(linkLife - 10*time.Second)}, nil
 }
 
 // ReadLink returns the key once the code is approved, "" while it isn't.

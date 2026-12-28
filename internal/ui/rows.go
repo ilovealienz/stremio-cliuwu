@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -59,19 +60,30 @@ func epItem(v stremio.Video, watched bool) Item {
 	return it
 }
 
+// epNumber is an entry's episode number, "" for a film or a library file. A
+// file's is only its place in the pack.
+func epNumber(e store.HistoryEntry) string {
+	if e.IsFilm() || e.Type == "other" {
+		return ""
+	}
+	return stremio.FmtEp(e.Season, e.Episode, e.VideoID)
+}
+
 func HistoryItem(e store.HistoryEntry) Item {
 	yr := e.Year
 	if yr == "" {
 		yr = "?"
 	}
 	ep := ""
-	if e.Episode > 0 {
-		ep = fmt.Sprintf("  S%02dE%02d", e.Season, e.Episode)
+	if !e.IsFilm() {
+		if e.Type != "other" {
+			ep = fmt.Sprintf("  S%02dE%02d", e.Season, e.Episode)
+		}
 		if e.EpTitle != "" {
 			ep += "  " + e.EpTitle
 		}
 	}
-	label := bold(e.Name) + grey("  ("+yr+")") + ep
+	label := bold(cmp.Or(e.Name, e.ID)) + grey("  ("+yr+")") + ep
 
 	badge := kindTag(e.Source, e.Type)
 	if e.Watched {
@@ -94,7 +106,7 @@ func ShowHistoryItem(sh store.ShowSummary) Item {
 	// No "(?)" filler. A library entry is a torrent name with no release
 	// year to know, so an empty pair of brackets says nothing except that
 	// something is missing.
-	label := bold(sh.Name)
+	label := bold(cmp.Or(sh.Name, sh.ID))
 	if sh.Year != "" {
 		label += "  " + grey("("+sh.Year+")")
 	}
@@ -141,7 +153,7 @@ func FavItem(f store.Favourite, recent []store.HistoryEntry) Item {
 	if f.Season > 0 {
 		season = fmt.Sprintf("  S%02d", f.Season)
 	}
-	label := fmt.Sprintf("%s  %s", bold(f.Name), grey("("+yr+")"))
+	label := fmt.Sprintf("%s  %s", bold(cmp.Or(f.Name, f.ID)), grey("("+yr+")"))
 
 	// Get watch progress from history
 	badge := kindTag(f.Source, f.Type) + season
@@ -158,10 +170,11 @@ func FavItem(f store.Favourite, recent []store.HistoryEntry) Item {
 		}
 		if lastEntry != nil {
 			if lastEntry.Watched {
-				badge += "  " + good("✓")
+				// Which one, or it reads as the whole show.
+				badge += fmt.Sprintf("  S%02dE%02d ", lastEntry.Season, lastEntry.Episode) + good("✓")
 			} else if lastEntry.Position > 0 && lastEntry.Duration > 0 {
 				badge += "  " + yell("▶ "+download.FmtSecs(lastEntry.Position))
-			} else if lastEntry.Episode > 0 {
+			} else if !lastEntry.IsFilm() {
 				badge += "  " + grey(fmt.Sprintf("S%02dE%02d", lastEntry.Season, lastEntry.Episode))
 			}
 		}

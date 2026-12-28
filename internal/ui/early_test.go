@@ -146,3 +146,30 @@ func TestEpisodeKeys(t *testing.T) {
 		t.Errorf("imdb id %q for a kitsu episode", id)
 	}
 }
+
+// -sf -a with no anime in the results opens nothing of another kind.
+func TestSearchFirstOfAKind(t *testing.T) {
+	for kind, opens := range map[string]bool{"": true, "movie": true, "anime": false} {
+		smokeApp(t, 100, 30)
+		s := newSearchScreenWith("film", kind, true)
+		s.SetSize(100, 28)
+		_, cmd := s.Update(searchMsg{id: s.id, metas: []stremio.Meta{
+			{ID: "tt200", Type: "series", Source: "show", Name: "A Show"},
+			{ID: "tt100", Type: "movie", Source: "movie", Name: "Film"},
+		}})
+		var got tea.Msg
+		if cmd != nil {
+			got = cmd()
+		}
+		p, pushed := got.(pushMsg)
+		if pushed != opens {
+			t.Errorf("%q: opened = %v", kind, pushed)
+		}
+		if _, film := p.s.(*streamScreen); kind == "movie" && !film {
+			t.Errorf("movie opened %T", p.s)
+		}
+		if !opens && len(s.shown) != 2 {
+			t.Errorf("%q: %d rows", kind, len(s.shown))
+		}
+	}
+}

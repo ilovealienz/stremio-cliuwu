@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -46,6 +47,7 @@ var downloadClient = &http.Client{
 		ResponseHeaderTimeout: 60 * time.Second,
 		ForceAttemptHTTP2:     true,
 		IdleConnTimeout:       90 * time.Second,
+		HTTP2:                 stremio.PingHTTP2,
 	},
 }
 
@@ -56,6 +58,8 @@ var downloadClient = &http.Client{
 var errStopped = errors.New("stopped")
 
 var errMismatch = errors.New("the partial file no longer matches the server — enter to start over")
+
+var errDiskFull = errors.New("not enough disk space")
 
 var errStalled = errors.New("the connection stalled — enter to resume")
 
@@ -163,7 +167,10 @@ var errWebPage = errors.New("the server sent a web page, not a video — the lin
 func linkErr(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return ue.Err
+		err = ue.Err
+	}
+	if errors.Is(err, io.EOF) {
+		return errors.New("the server closed the connection — enter to try again")
 	}
 	return err
 }
@@ -269,6 +276,23 @@ func LibraryPath(root, pack, rel string) string {
 	return filepath.Join(parts...)
 }
 
+// FlatNames gives a pack's files names for one folder. Two in different folders
+// with the same name get theirs in front.
+func FlatNames(rels []string) []string {
+	base := func(rel string) string { return strings.ToLower(BaseName(sizeSuffix.ReplaceAllString(rel, "$1"))) }
+	n := map[string]int{}
+	for _, rel := range rels {
+		n[base(rel)]++
+	}
+	out := make([]string, len(rels))
+	for i, rel := range rels {
+		if out[i] = rel; n[base(rel)] > 1 {
+			out[i] = strings.ReplaceAll(strings.Trim(rel, "/"), "/", " - ")
+		}
+	}
+	return out
+}
+
 // partRoom is what a download's name must leave for its partial files.
 // aria2c saves its resume file through a temporary name, the longest of them.
 const partRoom = len(".part.aria2__temp")
@@ -286,6 +310,11 @@ func fitFile(name string) string {
 // Path works out where a stream should land.
 func Path(root string, t store.StreamTarget, url string) string {
 	ext := extFromURL(url)
+	cfg := store.CfgNow()
+	movie, episode := cfg.MoviePattern, cfg.EpisodePattern
+	if !cfg.DownloadFolders {
+		movie, episode = store.FlatPattern(movie), store.FlatPattern(episode)
+	}
 
 	var segs []string
 	if t.Queue == nil {
@@ -293,14 +322,14 @@ func Path(root string, t store.StreamTarget, url string) string {
 		if name == "" {
 			name = t.Label
 		}
-		segs = store.ExpandPattern(store.CfgNow().MoviePattern, map[string]string{
+		segs = store.ExpandPattern(movie, map[string]string{
 			"title": name,
 			"year":  t.Meta.Year,
 		})
 	} else {
 		q := t.Queue
 		v := q.Episodes[q.Index]
-		segs = store.ExpandPattern(store.CfgNow().EpisodePattern, map[string]string{
+		segs = store.ExpandPattern(episode, map[string]string{
 			"show":    q.Show.Name,
 			"season":  fmt.Sprintf("%02d", q.Season),
 			"episode": fmt.Sprintf("%02d", v.Episode),
@@ -311,9 +340,6 @@ func Path(root string, t store.StreamTarget, url string) string {
 
 	if len(segs) == 0 {
 		segs = []string{"untitled"}
-	}
-	if !store.CfgNow().DownloadFolders {
-		segs = segs[len(segs)-1:]
 	}
 	for i := range segs {
 		max := store.MaxNameBytes
@@ -417,6 +443,8 @@ func fileSize(path string) int64 {
 
 // save writes the index. Takes a snapshot under the lock, writes outside it.
 func (d *Downloader) save() {
+	d.saveMu.Lock() // or an older list could be written last
+	defer d.saveMu.Unlock()
 	d.mu.Lock()
 	now := time.Now().Unix()
 	idx := downloadIndex{Version: 1, Items: make([]downloadRecord, 0, len(d.items))}
@@ -437,6 +465,7 @@ func (d *Downloader) save() {
 // ── Manager ───────────────────────────────────────────────────────────────────
 
 type Downloader struct {
+	saveMu  sync.Mutex // held over a write of the index, taken before mu
 	mu      sync.Mutex
 	items   []*Download
 	seq     int
@@ -803,6 +832,9 @@ func (d *Downloader) worker() {
 		}
 
 		err := d.fetch(dl)
+		if errors.Is(err, syscall.ENOSPC) {
+			err = errDiskFull // its own text starts with the long path
+		}
 		if err != nil { // can quote what the server said
 			if s := stremio.CleanText(err.Error()); s != err.Error() {
 				err = errors.New(s)
@@ -1105,8 +1137,11 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 			d.emit(TickMsg{})
 		}
 
-		if rerr == io.EOF {
-			return nil
+		d.mu.Lock()
+		sized := dl.Total > 0
+		d.mu.Unlock()
+		if rerr == io.EOF || sized && rerr == io.ErrUnexpectedEOF {
+			return nil // fetch checks it's all there
 		}
 		if rerr != nil {
 			// Our own abort surfaces here as a read error. It isn't a failure,
@@ -1120,6 +1155,9 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 			}
 			if stopped || errors.Is(rerr, context.Canceled) {
 				return errStopped
+			}
+			if rerr == io.ErrUnexpectedEOF {
+				return errors.New("the connection was cut off — enter to try again")
 			}
 			return rerr
 		}

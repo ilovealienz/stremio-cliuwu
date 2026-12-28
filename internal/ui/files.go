@@ -288,7 +288,7 @@ func (s *fileListScreen) Footer() string {
 	if s.nested {
 		pairs = append(pairs, [2]string{"F", "flat or folders"})
 	}
-	pairs = append(pairs, [2]string{"/", "filter"}, [2]string{"b/esc", "back"})
+	pairs = append(pairs, [2]string{"b/esc", "back"})
 	return withStatus(s.list.Status(), keyHint(pairs...))
 }
 
@@ -431,16 +431,21 @@ func (s *fileListScreen) queue(picked []int) tea.Cmd {
 		return s.withLinks(picked, func() tea.Cmd { s.asked = false; return s.queue(picked) })
 	}
 
-	queued, skipped := 0, 0
+	names := s.rel
+	if !ctx.cfg.DownloadFolders {
+		names = download.FlatNames(s.rel)
+	}
+	queued, skipped, name := 0, 0, ""
 	for _, i := range picked {
 		v := s.videos[i]
 		if v.URL() == "" {
 			skipped++
 			continue
 		}
-		path := download.LibraryPath(ctx.cfg.DownloadDir, s.meta.Name, s.rel[i])
+		path := download.LibraryPath(ctx.cfg.DownloadDir, s.meta.Name, names[i])
 		if _, ok := ctx.downloader.Add(download.BaseName(s.rel[i]), v.URL(), path, source(v.stream())); ok {
 			queued++
+			name = download.BaseName(s.rel[i])
 		} else {
 			skipped++
 		}
@@ -452,7 +457,7 @@ func (s *fileListScreen) queue(picked []int) tea.Cmd {
 	case queued == 0:
 		return toastErr("no files there")
 	case queued == 1:
-		return toast("queued " + download.BaseName(s.rel[picked[0]]))
+		return toast("queued " + name)
 	}
 	return toast(fmt.Sprintf("queued %d files", queued))
 }
@@ -549,12 +554,15 @@ func (s *fileListScreen) up() bool {
 		return false
 	}
 	trimmed := strings.TrimSuffix(s.dir, "/")
+	from := trimmed
 	if i := strings.LastIndex(trimmed, "/"); i >= 0 {
-		s.dir = trimmed[:i+1]
+		s.dir, from = trimmed[:i+1], trimmed[i+1:]
 	} else {
 		s.dir = ""
 	}
+	s.list.SetQuery("")
 	s.rebuild()
+	s.list.Focus(slices.IndexFunc(s.rows, func(r fileRow) bool { return r.dir && r.name == from }))
 	return true
 }
 
@@ -630,7 +638,10 @@ func (s *fileListScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 			if r := s.rows[i]; r.dir {
 				s.dir += r.name + "/"
+				s.list.SetQuery("") // it found the folder, not what's in it
+				s.list.ClearNum()
 				s.rebuild()
+				s.list.Focus(0)
 				return s, nil
 			}
 			s.list.ClearNum()

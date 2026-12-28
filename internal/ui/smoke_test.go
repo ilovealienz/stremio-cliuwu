@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -260,7 +262,8 @@ func smokeApp(t *testing.T, w, h int) *run {
 
 	cfg := store.Config{}
 	cfg.SetDefaults()
-	cfg.MpvPath = "/nonexistent/mpv"
+	cfg.MpvPath = filepath.Join(t.TempDir(), "mpv") // there, but can't be run
+	os.WriteFile(cfg.MpvPath, nil, 0600)
 	cfg.Posters = false
 	savedCfg := store.CfgNow()
 	t.Cleanup(func() { store.UseConfig(savedCfg) }) // settings toggles save over it
@@ -382,7 +385,7 @@ func TestSmokeMoreScreens(t *testing.T) {
 			see("An Anime")
 			r.keys("enter")
 			see("specials")
-			r.keys("enter")
+			r.keys("up", "enter")
 			see("Recap Collection")
 			see("The Movie")
 			r.keys("enter")
@@ -683,7 +686,7 @@ func TestSmokeUntaggedSpecial(t *testing.T) {
 	r.waitView("An Anime")
 	r.keys("enter")
 	r.waitView("specials")
-	r.keys("enter")
+	r.keys("up", "enter")
 	r.waitView("other specials")
 	r.keys("down", "down", "enter")
 	r.waitView("The Untagged Film")

@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 // ── Raw ANSI helpers ──────────────────────────────────────────────────────────
@@ -24,6 +26,18 @@ const (
 	cGrey    = "\033[90m"
 	cMagenta = "\033[95m"
 )
+
+// noColour is NO_COLOR, which lipgloss follows but the codes above don't.
+var noColour = termenv.EnvNoColor()
+
+var rawColour = regexp.MustCompile("\x1b\\[9[0-7]m")
+
+func dropColour(s string) string {
+	if !noColour {
+		return s
+	}
+	return rawColour.ReplaceAllString(s, "")
+}
 
 func bold(s string) string { return cBold + s + cReset }
 
@@ -70,6 +84,9 @@ var (
 	clRed     = lipgloss.Color("9")
 	clDarkRed = lipgloss.Color("124") // stopped, not failed — muted rather than alarming
 	clCyan    = lipgloss.Color("14")
+
+	// White can't be read on a light theme.
+	clText = lipgloss.AdaptiveColor{Light: "0", Dark: "15"}
 )
 
 // accentPresets are the named colours offered in settings. Anything else is
@@ -94,27 +111,32 @@ var accentOrder = []string{
 	"green", "lime", "yellow", "orange", "red", "grey", "white",
 }
 
+var hexColour = regexp.MustCompile(`^#([0-9a-f]{3}|[0-9a-f]{6})$`)
+
 // resolveAccent turns a config value into a colour. Unknown values fall back
 // to pink rather than rendering as unstyled text.
 func resolveAccent(name string) lipgloss.Color {
+	c, _ := parseAccent(name)
+	return c
+}
+
+// parseAccent also reports whether it knows the value.
+func parseAccent(name string) (lipgloss.Color, bool) {
 	name = strings.ToLower(strings.TrimSpace(name))
-	if name == "" {
-		return lipgloss.Color("13")
-	}
 	if v, ok := accentPresets[name]; ok {
-		return lipgloss.Color(v)
+		return lipgloss.Color(v), true
 	}
-	if strings.HasPrefix(name, "#") && (len(name) == 7 || len(name) == 4) {
-		return lipgloss.Color(name)
+	if hexColour.MatchString(name) {
+		return lipgloss.Color(name), true
 	}
 	if n, err := strconv.Atoi(name); err == nil && n >= 0 && n <= 255 {
-		return lipgloss.Color(name)
+		return lipgloss.Color(strconv.Itoa(n)), true
 	}
-	return lipgloss.Color("13")
+	return lipgloss.Color("13"), name == ""
 }
 
 var (
-	stTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15"))
+	stTitle = lipgloss.NewStyle().Bold(true).Foreground(clText)
 	stCrumb = lipgloss.NewStyle().Foreground(clDim)
 	stSub   = lipgloss.NewStyle().Foreground(clDim)
 	stHint  = lipgloss.NewStyle().Foreground(clGrey)
@@ -125,7 +147,7 @@ var (
 	stToast = lipgloss.NewStyle().Foreground(clCyan)
 	stFaint = lipgloss.NewStyle().Foreground(clGrey).Faint(true)
 
-	stSelected = lipgloss.NewStyle().Foreground(lipgloss.Color("15"))
+	stSelected = lipgloss.NewStyle().Foreground(clText)
 	stBarRest  = lipgloss.NewStyle().Foreground(clGrey)
 
 	// Everything below is rebuilt by applyAccent.

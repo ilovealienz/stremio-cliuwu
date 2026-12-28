@@ -46,6 +46,20 @@ func TestEpQueueStep(t *testing.T) {
 	}
 }
 
+// The last special leads nowhere: S01E01 would come up as next on the account,
+// even with the whole show watched.
+func TestLastSpecialHasNoNext(t *testing.T) {
+	sp := []Video{{ID: "sp1", Episode: 1}, {ID: "sp2", Episode: 2}}
+	q := &EpQueue{Episodes: sp, All: append([]Video{{ID: "s1e1", Season: 1, Episode: 1}}, sp...)}
+	if v, _, ok := q.Upcoming(); !ok || v.ID != "sp2" {
+		t.Errorf("after the first special: %q", v.ID)
+	}
+	q.Index = 1
+	if v, _, ok := q.Upcoming(); ok {
+		t.Errorf("after the last special: %q", v.ID)
+	}
+}
+
 func TestEpQueueNextSeason(t *testing.T) {
 	aired, later := "2001-01-01", "2999-01-01"
 	all := []Video{
@@ -56,6 +70,9 @@ func TestEpQueueNextSeason(t *testing.T) {
 		{ID: "s3e1", Season: 3, Episode: 1, Released: aired},
 		{ID: "s3e1dup", Season: 3, Episode: 1, Released: aired},
 		{ID: "s4e1", Season: 4, Episode: 1, Released: later},
+		{ID: "s5e1", Season: 5, Episode: 1, Released: aired},
+		{ID: "s6e1", Season: 6, Episode: 1},
+		{ID: "s7e1", Season: 7, Episode: 1},
 	}
 	season := func(s, i int) *EpQueue {
 		var eps []Video
@@ -76,6 +93,8 @@ func TestEpQueueNextSeason(t *testing.T) {
 		{"finale, off", season(1, 1), false, ""},
 		{"finale, on", season(1, 1), true, "s3e1dup"}, // season 2 missing, duplicate dropped
 		{"premiere not out", season(3, 1), true, ""},
+		{"premiere with no date", season(5, 0), true, ""},
+		{"show with no dates", season(6, 0), true, "s7e1"},
 		{"from specials", season(0, 0), true, ""},
 		{"nil", nil, true, ""},
 	} {

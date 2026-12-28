@@ -112,6 +112,9 @@ func forgetSeen(remove bool) {
 	seenMu.Unlock()
 }
 
+// stamped has the lastWatched each title last had when sent from here.
+var stamped sync.Map
+
 // sent notes our own pushes, so the next pull doesn't read them back, unless
 // was, what they were made from, has another device's change not read yet.
 func sent(items, was []json.RawMessage) {
@@ -130,10 +133,14 @@ func sent(items, was []json.RawMessage) {
 	}
 	n := len(lib)
 	for _, raw := range items {
-		var h itemHead
+		var h struct {
+			itemHead
+			State itemState `json:"state"`
+		}
 		if json.Unmarshal(raw, &h) != nil {
 			continue
 		}
+		stamped.Store(h.ID, deref(h.State.LastWatched))
 		if t, err := time.Parse(time.RFC3339, h.MTime); err == nil {
 			seen[h.ID] = t.UnixMilli()
 			delete(passed, h.ID)
@@ -164,7 +171,9 @@ func readLost() error {
 	if f < stampNo {
 		for id := range lib {
 			seen[id] = 1
-			delete(lib, id)
+			if len(favsOf(id)) == 0 { // one still here may have been taken off there
+				delete(lib, id)
+			}
 		}
 	}
 	if len(seen) == 0 {
@@ -569,6 +578,9 @@ func toRemote(raw []byte) (store.Remote, bool) {
 	}
 	// Marking a season not all aired on stremio moves it to a date to come.
 	r.LastWatched = min(r.LastWatched, r.At)
+	if it.unplayed() {
+		r.LastWatched = 0
+	}
 	if r.Source = source(h.ID, h.Type); !Syncable(h.ID) {
 		// An addon's own title: opened through that addon.
 		if Claimed != nil {
@@ -595,11 +607,14 @@ func toRemote(raw []byte) (store.Remote, bool) {
 	// anything shorter than minLen is an addon's status clip.
 	if (!h.Removed || h.Temp) && s.TimeOffset > 1000 && s.Duration >= minLen*1000 {
 		r.Pos, r.Dur = s.TimeOffset/1000, s.Duration/1000
+	} else if s.TimeOffset > 1000 && s.Duration >= minLen*1000 {
+		r.OldPos, r.OldDur = s.TimeOffset/1000, s.Duration/1000
 	}
 	r.Played = s.TimesWatched > 0 || r.Pos > 0 ||
 		r.Type == "other" && r.LastWatched > 0 && r.VideoID != "" && r.VideoID != r.ID // a library file opened there
 	// Only films get timesWatched from here, so for a show it can be 0.
-	r.Next = !r.Played && r.Type == "series" && (!h.Removed || h.Temp) && s.TimeOffset == 1
+	r.Start = r.Type == "series" && s.TimeOffset == 1
+	r.Next = !r.Played && r.Start && (!h.Removed || h.Temp)
 	return r, true
 }
 

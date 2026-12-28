@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -155,9 +156,9 @@ func TestHistoryShowsAndClear(t *testing.T) {
 
 	a := stremio.Meta{ID: "tta", Name: "Alpha", Type: "series"}
 	b := stremio.Meta{ID: "ttb", Name: "Beta", Type: "series"}
-	SetSeasonWatched(a, 1, []stremio.Video{{ID: "tta:1:1", Episode: 1}, {ID: "tta:1:2", Episode: 2}}, true)
+	SetSeasonWatched(a, 1, []stremio.Video{{ID: "tta:1:1", Episode: 1}, {ID: "tta:1:2", Episode: 2}}, nil, true)
 	hist.data.Shows["tta"].SeenAt = 100
-	SetSeasonWatched(b, 1, []stremio.Video{{ID: "ttb:1:1", Episode: 1}}, true)
+	SetSeasonWatched(b, 1, []stremio.Video{{ID: "ttb:1:1", Episode: 1}}, nil, true)
 	hist.data.Shows["ttb"].SeenAt = 200
 	AddHistory(HistoryEntry{ID: "ttc", Name: "Opened only", Type: "movie"}, 0) // no progress: not a show you've watched
 
@@ -314,4 +315,221 @@ func TestContinueAirsWhileOpen(t *testing.T) {
 	if c := ContinueTarget(); c == nil || c.Airing != "" {
 		t.Fatalf("after it aired: %+v", c)
 	}
+}
+
+// Finishing a film, or a show with nothing after it, goes back to the show
+// that was next up before.
+func TestContinueAfterAFilm(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	add := func(e HistoryEntry, pos float64) {
+		AddHistory(e, 300)
+		UpdatePosition(e.VideoID, pos, 1440)
+		InvalidateInProgress()
+	}
+	film := func(id string) HistoryEntry { return HistoryEntry{Name: id, ID: id, Type: "movie", VideoID: id} }
+	show := func(id, released string) HistoryEntry {
+		return HistoryEntry{
+			Name: id, ID: id, Type: "series", Season: 1, Episode: 5, VideoID: id + ":1:5",
+			NextVideoID: id + ":1:6", NextSeason: 1, NextEpisode: 6, NextReleased: released,
+		}
+	}
+	want := func(id string) {
+		t.Helper()
+		if c := ContinueTarget(); c == nil || c.Entry.ID != id {
+			t.Fatalf("got %+v, want %s", c, id)
+		}
+	}
+
+	add(show("soon", time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339)), 1440)
+	add(film("f1"), 1440)
+	want("soon") // better than nothing
+
+	add(film("half"), 600)
+	add(show("out", ""), 1440)
+	add(show("soon2", time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339)), 1440)
+	add(film("f2"), 1440)
+	want("out") // the latest that can be watched now
+
+	SetWatchedByEpisode(HistoryEntry{Name: "out", ID: "out", Type: "series", Season: 1, Episode: 6, VideoID: "out:1:6"}, true)
+	add(film("f3"), 1440)
+	want("half")
+}
+
+// A special watched in the middle of a season doesn't take the show off.
+func TestContinueAfterTheLastSpecial(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	watch := func(e HistoryEntry) {
+		e.Name, e.ID, e.Type = "S", "tt1", "series"
+		SetWatchedByEpisode(e, true)
+		InvalidateInProgress()
+	}
+	watch(HistoryEntry{Season: 3, Episode: 4, VideoID: "tt1:3:4", NextVideoID: "tt1:3:5", NextSeason: 3, NextEpisode: 5})
+	watch(HistoryEntry{Season: 0, Episode: 2, VideoID: "tt1:0:2"})
+	c, l := ContinueTarget(), ContinueList(5)
+	if c == nil || c.Entry.VideoID != "tt1:3:5" || len(l) != 1 || l[0].Entry.VideoID != "tt1:3:5" {
+		t.Errorf("after the special: %+v, %+v", c, l)
+	}
+
+	// All watched: nothing to go on with.
+	watch(HistoryEntry{Season: 3, Episode: 5, VideoID: "tt1:3:5"})
+	watch(HistoryEntry{Season: 0, Episode: 2, VideoID: "tt1:0:2"})
+	if c, l := ContinueTarget(), ContinueList(5); c != nil || len(l) != 0 {
+		t.Errorf("finished: %+v, %+v", c, l)
+	}
+}
+
+// Episodes seen out of order: the next one is the first not seen yet.
+func TestContinueAfterAGapFilled(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	tick := func(ep, of int) {
+		e := HistoryEntry{Name: "Show", ID: "tt9", Type: "series", Season: 1, Episode: ep, VideoID: fmt.Sprintf("tt9:1:%d", ep), EpisodeTotal: of}
+		if ep < of {
+			e.NextVideoID, e.NextSeason, e.NextEpisode = fmt.Sprintf("tt9:1:%d", ep+1), 1, ep+1
+		}
+		SetWatchedByEpisode(e, true)
+		InvalidateInProgress()
+	}
+	check := func(when, id, last string) {
+		t.Helper()
+		c, l := ContinueTarget(), ContinueList(5)
+		if id == "" {
+			if c != nil || len(l) != 0 {
+				t.Errorf("%s: %+v %+v", when, c, l)
+			}
+			return
+		}
+		if c == nil || c.Entry.VideoID != id || c.LastLabel != last || len(l) != 1 || l[0].Entry.VideoID != id {
+			t.Errorf("%s: %+v %+v", when, c, l)
+		}
+	}
+	tick(1, 5)
+	tick(3, 5)
+	tick(4, 5)
+	tick(2, 5)
+	check("2 after 3 and 4", "tt9:1:5", "S01E02")
+	tick(5, 5)
+	tick(1, 5)
+	check("1 again after all", "", "")
+
+	// Rows that lead to each other end.
+	for i := range hist.data.Recent {
+		hist.data.Recent[i].NextVideoID, hist.data.Recent[i].NextSeason, hist.data.Recent[i].NextEpisode = "tt9:1:1", 1, 1
+	}
+	InvalidateInProgress()
+	check("a loop", "", "")
+}
+
+// A season ticked whole leads on to the first episode after it not seen yet.
+func TestContinueAfterATickedSeason(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	m := stremio.Meta{ID: "tt9", Name: "Show", Type: "series"}
+	by, all := map[int][]stremio.Video{}, []stremio.Video{}
+	for _, season := range []int{3, 0, 2, 1} { // no order to count on
+		for ep := 1; ep <= 2; ep++ {
+			v := stremio.Video{ID: fmt.Sprintf("tt9:%d:%d", season, ep), Season: season, Episode: ep}
+			if season == 3 && ep == 2 {
+				v.Released = "2999-01-01T00:00:00.000Z"
+			}
+			by[season], all = append(by[season], v), append(all, v)
+		}
+	}
+	for _, c := range []struct {
+		season       int
+		next, airing string
+	}{{0, "", ""}, {2, "tt9:3:1", ""}, {1, "tt9:3:1", ""}, {3, "tt9:3:2", "2999-01-01T00:00:00.000Z"}} {
+		SetSeasonWatched(m, c.season, by[c.season], all, true)
+		InvalidateInProgress()
+		got := ContinueTarget()
+		if c.next == "" {
+			if got != nil {
+				t.Errorf("season %d: %+v", c.season, got)
+			}
+			continue
+		}
+		if got == nil || got.Entry.VideoID != c.next || got.Airing != c.airing {
+			t.Errorf("season %d: %+v", c.season, got)
+		}
+	}
+}
+
+// An episode missed in a ticked season, watched later, leads past the rest.
+func TestContinueAfterOneMissedInATickedSeason(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	m := stremio.Meta{ID: "tt9", Name: "Show", Type: "series"}
+	by, all := map[int][]stremio.Video{}, []stremio.Video{}
+	for season := 1; season <= 3; season++ {
+		for ep := 1; ep <= 4; ep++ {
+			v := stremio.Video{ID: fmt.Sprintf("tt9:%d:%d", season, ep), Season: season, Episode: ep}
+			by[season], all = append(by[season], v), append(all, v)
+		}
+	}
+	tick := func(season, ep, nextSeason, nextEp int, on bool) {
+		SetWatchedByEpisode(HistoryEntry{Name: "Show", ID: "tt9", Type: "series", Season: season, Episode: ep, VideoID: fmt.Sprintf("tt9:%d:%d", season, ep),
+			NextVideoID: fmt.Sprintf("tt9:%d:%d", nextSeason, nextEp), NextSeason: nextSeason, NextEpisode: nextEp}, on)
+	}
+	check := func(when string, season, ep int) {
+		t.Helper()
+		InvalidateInProgress()
+		c, l := ContinueTarget(), ContinueList(5)
+		if c == nil || c.Entry.Season != season || c.Entry.Episode != ep || len(l) != 1 || l[0].Entry.Season != season || l[0].Entry.Episode != ep {
+			t.Errorf("%s: %+v %+v", when, c, l)
+		}
+	}
+	SetSeasonWatched(m, 1, by[1], all, true)
+	tick(1, 2, 1, 3, false)
+	tick(1, 2, 1, 3, true)
+	check("missed one", 2, 1)
+
+	SetSeasonWatched(m, 2, by[2], all, true)
+	tick(1, 4, 2, 1, true)
+	check("last again, season 2 ticked", 3, 1)
+
+	tick(2, 3, 2, 4, false)
+	check("2:3 unticked", 2, 3)
+}
+
+// A ticked season leads past later ones ticked too, until one is unticked.
+func TestContinueAfterALaterSeasonUnticked(t *testing.T) {
+	tempData(t)
+	old := hist
+	hist = &historyStore{}
+	defer func() { hist = old }()
+	m := stremio.Meta{ID: "tt9", Name: "Show", Type: "series"}
+	by, all := map[int][]stremio.Video{}, []stremio.Video{}
+	for season := 1; season <= 4; season++ {
+		for ep := 1; ep <= 3; ep++ {
+			v := stremio.Video{ID: fmt.Sprintf("tt9:%d:%d", season, ep), Season: season, Episode: ep}
+			by[season], all = append(by[season], v), append(all, v)
+		}
+	}
+	check := func(when string, season, ep int) {
+		t.Helper()
+		InvalidateInProgress()
+		if c := ContinueTarget(); c == nil || c.Entry.Season != season || c.Entry.Episode != ep || c.LastLabel != "S01E03" {
+			t.Errorf("%s: %+v", when, c)
+		}
+	}
+	SetSeasonWatched(m, 2, by[2], all, true)
+	SetSeasonWatched(m, 3, by[3], all, true)
+	SetSeasonWatched(m, 1, by[1], all, true)
+	check("all three", 4, 1)
+	SetWatchedByEpisode(HistoryEntry{ID: "tt9", Type: "series", Season: 3, Episode: 2, VideoID: "tt9:3:2"}, false)
+	check("3:2 unticked", 3, 2)
+	SetSeasonWatched(m, 2, by[2], all, false)
+	check("season 2 unticked", 2, 1)
 }

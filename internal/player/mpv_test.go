@@ -172,6 +172,15 @@ func TestRealMpvAddSubtitle(t *testing.T) {
 	if err != nil || resp["data"] != "English" {
 		t.Fatalf("selected sub: %v %v", resp["data"], err)
 	}
+	before, _ := p.command("get_property", "track-list/count")
+
+	// Picked again, it's the same track, not another one.
+	if msg := p.AddSubtitle(srt, "English", "eng")().(SubtitleAddedMsg); msg.Err != nil {
+		t.Fatal(msg.Err)
+	}
+	if resp, _ := p.command("get_property", "track-list/count"); resp["data"] != before["data"] {
+		t.Errorf("%v tracks after picking it again, had %v", resp["data"], before["data"])
+	}
 	if msg := p.AddSubtitle(filepath.Join(t.TempDir(), "gone.srt"), "", "")().(SubtitleAddedMsg); msg.Err == nil {
 		t.Fatal("a missing subtitle reported as added")
 	}
@@ -189,6 +198,33 @@ func TestRealMpvKindCommand(t *testing.T) {
 		delay, _ := p.command("get_property", "sub-delay")
 		return scale["data"] == 1.5 && delay["data"] == 2.0
 	})
+}
+
+// A subtitle language changed while mpv is open counts from the next file.
+func TestRealMpvSubtitleLanguageChanged(t *testing.T) {
+	p := realMpv(t)
+	cfg := p.cfg
+	cfg.SubtitleLang = "eng"
+	p.SetConfig(cfg)
+	file := clip(t, 300)
+	slang := func() string {
+		r, _ := p.command("get_property", "slang")
+		return fmt.Sprint(r["data"])
+	}
+	play := func(id string) {
+		p.play(episodeReq(id, file))
+		waitFor(t, "playing", 10*time.Second, func() bool { return p.State().Duration > 0 && !p.State().Loading })
+	}
+	play(vid(7, 1))
+	if got := slang(); got != "[eng]" {
+		t.Fatalf("started with %s", got)
+	}
+	cfg.SubtitleLang = "spa, eng"
+	p.SetConfig(cfg)
+	play(vid(7, 2))
+	if got := slang(); got != "[spa eng]" {
+		t.Errorf("next file has %s", got)
+	}
 }
 
 // Without a runtime dir (always so on macOS) the socket goes in the app's own

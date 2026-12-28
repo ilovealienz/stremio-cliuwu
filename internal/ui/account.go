@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 	"rsc.io/qr"
 
 	"stremio-cliuwu/internal/account"
@@ -252,13 +253,28 @@ func (s *accountScreen) View() string {
 		line(grey("r for a sign-in code · e for email and password"))
 		return b.String()
 	}
-	line("scan the code, or open " + accent(s.link.URL))
-	line("in a browser signed in to stremio.com, and approve " + bold(s.link.Code))
-	line("")
-	for _, l := range strings.Split(s.qr, "\n") {
+	wrap := lipgloss.NewStyle()
+	if s.w > 0 {
+		wrap = wrap.Width(max(10, s.w-3))
+	}
+	how := func(start string) []string {
+		return strings.Split(wrap.Render(start+accent(s.link.URL)+" in a browser signed in to stremio.com, and approve "+bold(s.link.Code)), "\n")
+	}
+	code := strings.Split(s.qr, "\n")
+	text := how("scan the code, or open ")
+	if s.h > 0 && (len(text)+1+len(code) > s.h+1 || lipgloss.Width(code[0])+2 > s.w) { // its white edge can go
+		text, code = how("open "), nil // part of one can't be scanned
+	}
+	for _, l := range text {
 		line(l)
 	}
 	line("")
+	for _, l := range code {
+		line(l)
+	}
+	if code != nil {
+		line("")
+	}
 	line(grey("waiting for approval · the code lasts 5 minutes"))
 	return b.String()
 }
@@ -276,6 +292,9 @@ func qrBlock(text string) string {
 	const quiet = 2
 	n := c.Size + 2*quiet
 	dark := func(x, y int) bool { return c.Black(x-quiet, y-quiet) }
+	// Without colours it would be drawn in the terminal's own, so inside out
+	// on a dark one.
+	plain := lipgloss.ColorProfile() == termenv.Ascii
 	var out strings.Builder
 	var row strings.Builder
 	for y := 0; y < n; y += 2 {
@@ -294,6 +313,10 @@ func qrBlock(text string) string {
 		}
 		if y > 0 {
 			out.WriteByte('\n')
+		}
+		if plain {
+			out.WriteString("\x1b[30;47m" + row.String() + cReset)
+			continue
 		}
 		out.WriteString(qrStyle.Render(row.String()))
 	}
@@ -418,7 +441,7 @@ func syncNow(addons []stremio.Addon, own bool) (in, out int, err error) {
 	account.Identify(true) // before the titles are read, as it can change their tags
 	tag := account.Current().Tag()
 	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
-		return !account.Handles(l.Type, l.ID) || own && l.Acc != tag
+		return !account.Handles(l.Type, l.ID) || own && (l.Acc != tag || l.Out > 0 || !l.Synced && l.At > 0)
 	})
 	return account.SyncNow(titles, episodesFrom(addons))
 }

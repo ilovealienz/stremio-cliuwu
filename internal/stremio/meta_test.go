@@ -519,3 +519,117 @@ func TestPartOfAnimeNotCached(t *testing.T) {
 		t.Errorf("%d episodes once it's back", n)
 	}
 }
+
+// A search one addon missed isn't kept: searching again asks it again.
+func TestSearchAsksAFailedAddonAgain(t *testing.T) {
+	mk := func(host string) Addon {
+		return manifestAddon(host, `{"types":["movie"],"resources":["catalog"],"catalogs":[{"type":"movie","id":"top","extra":[{"name":"search"}]}]}`)
+	}
+	found := func(id string) any {
+		return map[string]any{"metas": []any{map[string]any{"id": id, "name": id}}}
+	}
+	w := useWorld(t, map[string]any{"b.test/catalog/movie/top/search=x.json": found("tt2")})
+	addons := []Addon{mk("a.test"), mk("b.test")}
+
+	down := &downHost{host: "a.test", next: w}
+	HTTPClient.Transport = down
+	if m, err := Search(addons, "x"); err != nil || len(m) != 1 {
+		t.Fatalf("%+v %v", m, err)
+	}
+	HTTPClient.Transport = w
+	w.routes["a.test/catalog/movie/top/search=x.json"] = found("tt1")
+	if m, _ := Search(addons, "x"); len(m) != 2 {
+		t.Fatalf("still without the addon that failed: %+v", m)
+	}
+
+	// One that answers it has no such page is not asked each time.
+	delete(w.routes, "a.test/catalog/movie/top/search=x.json")
+	ClearCaches()
+	Search(addons, "x")
+	n := w.count("b.test/catalog/movie/top/search=x.json")
+	Search(addons, "x")
+	if got := w.count("b.test/catalog/movie/top/search=x.json"); got != n {
+		t.Errorf("asked again, %d times", got-n)
+	}
+}
+
+// downHost fails every request to host.
+type downHost struct {
+	host string
+	next http.RoundTripper
+}
+
+func (d *downHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host == d.host {
+		return nil, errors.New("connection refused")
+	}
+	return d.next.RoundTrip(r)
+}
+
+// OMDb gives a day without a time, often the day before in UTC. It doesn't
+// make an episode still to come count as out.
+func TestOMDbDateKeepsEpisodeUnaired(t *testing.T) {
+	soon := time.Now().Add(3 * time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	yesterday := time.Now().Add(-24 * time.Hour).UTC().Format("2006-01-02")
+	useWorld(t, map[string]any{
+		"www.omdbapi.com/?i=tt5&Season=1&apikey=k": map[string]any{"Episodes": []any{
+			map[string]any{"Episode": "1", "Title": "Finale", "Released": yesterday},
+		}},
+	})
+	sm := SeriesMeta{Videos: []Video{{ID: "tt5:1:1", Season: 1, Episode: 1, Released: soon}}}
+	eps := GetSeasonEpisodes(Meta{ID: "tt5", Source: "show"}, 1, sm, "k")
+	if len(eps) != 1 || VideoAired(eps[0]) || eps[0].Title != "Finale" {
+		t.Fatalf("%+v", eps)
+	}
+}
+
+type netDown struct{ down *bool }
+
+func (n netDown) RoundTrip(r *http.Request) (*http.Response, error) {
+	if *n.down {
+		return nil, errors.New("network is unreachable")
+	}
+	rec := httptest.NewRecorder()
+	if strings.Contains(r.URL.Path, "tt1234567") {
+		rec.WriteString(`{"meta":{"id":"tt1234567","name":"Dark","releaseInfo":"2017-2020"}}`)
+	} else {
+		rec.WriteHeader(http.StatusNotFound)
+	}
+	return rec.Result(), nil
+}
+
+// An id searched for while offline isn't one nobody has: it says why, and is
+// asked again once the network is back.
+func TestIDSearchedOffline(t *testing.T) {
+	saved, down := HTTPClient.Transport, true
+	HTTPClient.Transport = netDown{&down}
+	t.Cleanup(func() { HTTPClient.Transport = saved; ClearCaches() })
+	ClearCaches()
+	addons := []Addon{manifestAddon("up.test", `{"id":"u","resources":["meta"],"types":["series"]}`)}
+
+	if m, err := Search(addons, "tt1234567"); len(m) != 0 || err == nil {
+		t.Errorf("offline: %v, %v; want an error", m, err)
+	}
+	down = false
+	if m, err := Search(addons, "tt1234567"); len(m) != 1 || err != nil {
+		t.Fatalf("back online: %v, %v", m, err)
+	}
+	if m, err := Search(addons, "tt7654321"); len(m) != 0 || err != nil {
+		t.Errorf("one nobody has: %v, %v", m, err)
+	}
+	if _, kept := CacheMetaDetail.Get("series:tt7654321"); !kept {
+		t.Error("one nobody has would be asked for each time")
+	}
+}
+
+// Found by id, a title has the year it has when found by name.
+func TestIDSearchYear(t *testing.T) {
+	saved, down := HTTPClient.Transport, false
+	HTTPClient.Transport = netDown{&down}
+	t.Cleanup(func() { HTTPClient.Transport = saved; ClearCaches() })
+	ClearCaches()
+	addons := []Addon{manifestAddon("up.test", `{"id":"u","resources":["meta"],"types":["series"]}`)}
+	if m, _ := Search(addons, "tt1234567"); len(m) != 1 || m[0].Year != "2017" || m[0].Source != "show" {
+		t.Errorf("found %+v", m)
+	}
+}

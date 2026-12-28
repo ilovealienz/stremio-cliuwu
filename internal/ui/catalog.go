@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -216,7 +217,7 @@ type catalogScreen struct {
 
 func newCatalogScreen(ref stremio.CatalogRef) *catalogScreen {
 	l := newList()
-	l.Empty = "empty catalog"
+	l.Empty = emptyCatalog
 	return &catalogScreen{
 		id: poster.NewAsyncID(), ref: ref, list: l,
 		busy: newBusy("loading…"), info: newInfoPane(),
@@ -270,11 +271,14 @@ func (s *catalogScreen) resume() tea.Cmd {
 	return s.loadPage(len(s.metas))
 }
 
+const emptyCatalog = "empty catalog"
+
 func (s *catalogScreen) setGenre(g string) tea.Cmd {
 	s.genre = g
 	s.loaded = false
 	s.metas = nil
 	s.hasMore = false
+	s.list.Empty = emptyCatalog // it may say why the last one didn't load
 	s.list.SetItems(nil)
 	return s.loadPage(0)
 }
@@ -628,12 +632,13 @@ func (s *searchScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		s.collectCats()
 
 		// Preselected category, if that kind came back at all.
+		var none tea.Cmd
 		if s.wantCat != "" {
-			for i, c := range s.cats {
-				if c == s.wantCat {
-					s.catIdx = i
-					break
-				}
+			if i := slices.Index(s.cats, s.wantCat); i > 0 {
+				s.catIdx = i
+			} else if len(s.metas) > 0 {
+				s.autoDone = true // the first hit is another kind
+				none = toast("no " + s.wantCat + " found, showing everything")
 			}
 		}
 		s.rebuild()
@@ -642,7 +647,7 @@ func (s *searchScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			s.autoDone = true
 			return s, push(openMeta(s.metas[s.shown[0]], noSeason))
 		}
-		return s, s.syncInfo()
+		return s, tea.Batch(none, s.syncInfo())
 
 	case tea.WindowSizeMsg:
 		return s, tea.Batch(s.syncInfo(), s.info.Update(msg))

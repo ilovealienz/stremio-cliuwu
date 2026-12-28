@@ -386,3 +386,40 @@ func TestAria2HeldSidecarKeepsPartial(t *testing.T) {
 		t.Fatalf("partial now %q", b)
 	}
 }
+
+// A disk filling up stops the download while aria2c can still save where it
+// got to, and it carries on once there's room.
+func TestAria2StopsBeforeDiskIsFull(t *testing.T) {
+	d, path := aria2Setup(t)
+	fs := newFileServer(t)
+	saved := aria2Room
+	t.Cleanup(func() { aria2Room = saved })
+	avail, ok := freeSpace(filepath.Dir(path))
+	if !ok {
+		t.Skip("free space unknown")
+	}
+	st := aria2Status{Total: int64(avail) + 1<<40, Speed: 1}
+	if aria2Room = 0; lowSpace(filepath.Dir(path), st) {
+		t.Error("stopped with room left")
+	}
+	aria2Room = avail + 1<<40
+	if !lowSpace(filepath.Dir(path), st) {
+		t.Error("not stopped when it won't fit")
+	}
+	if st.Total = 100; lowSpace(filepath.Dir(path), st) {
+		t.Error("stopped though it fits")
+	}
+
+	d.Add("ep", fs.URL+"/files/ep.mkv", path, Source{})
+	stopAt(t, d, 0.2)
+	// As a full disk leaves it.
+	if err := os.WriteFile(controlPath(path), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	d.Resume(only(d).ID)
+	waitFor(t, "finish", func() bool { s := only(d).State; return s == Done || s == Failed })
+	if err := only(d).Err; err != nil {
+		t.Fatalf("empty resume file: %v", err)
+	}
+	sameBytes(t, path, fs.files["ep.mkv"])
+}

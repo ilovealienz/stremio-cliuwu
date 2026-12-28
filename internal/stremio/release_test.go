@@ -154,6 +154,24 @@ func TestLanguages(t *testing.T) {
 		t.Errorf("english only: %q", got)
 	}
 
+	many := "🇬🇧 / 🇯🇵 / 🇷🇺 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇰🇷 / 🇨🇳 / 🇫🇷 / 🇩🇪 / 🇳🇱 / 🇮🇳 / 🇵🇱 / 🇨🇿"
+	for _, c := range []struct{ text, want string }{
+		{"[TB+] ComeTorz 1080p \nShow.mkv \n🇬🇧 Subs / 🇬🇧 / 🇸🇦 / 💃 / 🇫🇷", ""},
+		{"[TB+] ComeTorz 1080p \n[Judas] Show.mkv \n🇬🇧 / 🇯🇵 Subs / 🇬🇧 / 🇫🇷", "jp"},
+		{"[Judas][Dual-Audio][Multi-Subs]\n🇬🇧 / 🇮🇹 Subs / 🇫🇷", "it"},
+		{"🇬🇧 / 💃 / 🇪🇸 Subs / 🇬🇧", "es,mx"},
+		{"Dubbed / Multi Subs / Dual Audio / 🇬🇧 / 🇷🇺 / 🇮🇹 / 🇵🇹", ""},
+		{"Multi Subs / Dual Audio / 🇬🇧 / 🇮🇹", "it"},
+		{"Dubbed / Multi Audio / Multi Subs / 🇬🇧 / 🇫🇷 / 🇮🇹", "fr,it"},
+		{many, ""},
+		{"Multi Audio / " + many, "cn,cz,de,es,fr,in,it,jp,kr,nl,pl,pt,ru"},
+		{"🇫🇷", "fr"},
+	} {
+		if got := strings.Join(FlagLangs(c.text), ","); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.text, got, c.want)
+		}
+	}
+
 	eng := ParseReleaseName("Show.S01E05.1080p.WEB.h264-GRP")
 	ita := ParseReleaseName("Show.S01E06.1080p.WEB.h264-GRP").WithLangs([]string{"it"})
 	if eng.Matches(ita)[0] || ita.Matches(eng)[0] {

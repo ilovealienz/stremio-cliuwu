@@ -215,6 +215,8 @@ func TestStreamBytes(t *testing.T) {
 		{Stream{Title: "no size here 1080p"}, 0},
 		{Stream{Description: "📊 8.5 Mbps"}, 0},
 		{Stream{Description: "(12 Mbps) 💾 4.2 GB"}, gib(4.2)},
+		{Stream{Title: "Show.S01E02.720p.x264.350MB-GRP"}, 350 << 20},
+		{Stream{Title: "Show_S01E02_720p_350MB"}, 350 << 20},
 		{Stream{Description: "📦 4.2 GB · 12 ᴹᵇᵖˢ"}, gib(4.2)},
 	} {
 		if got := StreamBytes(c.st); got != c.want {

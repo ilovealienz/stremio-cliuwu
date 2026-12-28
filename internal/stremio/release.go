@@ -64,7 +64,7 @@ var rx struct {
 
 	resolution, source, service, codec, audio, hdr, flags, edition, lang []tag
 
-	animeGroup, sceneGroup, parenGroup, byGroup, tagWord, siteSuffix, junkSuffix, notGroup, trailing, ext, releaseLike, multiSubs, subsMarker, audioNote, episodeMark, hashOrNum, seasonEp, digits, airDate, extra *regexp.Regexp
+	animeGroup, sceneGroup, parenGroup, byGroup, tagWord, siteSuffix, junkSuffix, notGroup, trailing, ext, releaseLike, multiSubs, subsMarker, audioNote, multiAudio, flagSubs, episodeMark, hashOrNum, seasonEp, digits, airDate, extra *regexp.Regexp
 }
 
 func loadRx() {
@@ -181,6 +181,8 @@ func loadRx() {
 		rx.hashOrNum = regexp.MustCompile(`^(?:\d+|[0-9a-f]{8})$`)
 		rx.subsMarker = regexp.MustCompile(`(?i)multi(?:ple)?[ ._\-]?sub(?:s|titles?)?|napisy|subtitulad[ao]`)
 		rx.audioNote = regexp.MustCompile(`(?i)(?:multi|dual)[ ._\-]?audio|dubbed`)
+		rx.multiAudio = regexp.MustCompile(`(?i)multi[ ._\-]?audio`)
+		rx.flagSubs = regexp.MustCompile(`(?m)^(.*[\x{1F1E6}-\x{1F1FF}💃])\s+Subs\b`)
 		rx.sceneGroup = regexp.MustCompile(`-([A-Za-z0-9]+(?:\.[A-Za-z][A-Za-z0-9]*)?)$`)
 		// P2P groups like QxR sign off inside the last brackets: (... x265 Tigole).
 		// A reposter's name after the group: -FLUX_Morgann23.
@@ -293,28 +295,55 @@ func beforeSubs(name string) string {
 	return name
 }
 
-// FlagLangs reads the languages addons show as flags (Torrentio, AIOStreams)
-// out of a stream's text. English (🇬🇧, 🇺🇸) is left out, as with Langs.
-// Next to "Multi Subs" with nothing about the audio, the flags may be the
-// subtitles', so they're not read.
+// FlagLangs reads the audio languages addons show as flags (Torrentio,
+// AIOStreams) out of a stream's text. English (🇬🇧, 🇺🇸) is left out, as with
+// Langs. AIOStreams puts the audio before "Subs /" and the subtitles after.
+// Torrentio mixes the two, so flags that look like the subtitles' aren't read.
 func FlagLangs(text string) []string {
 	loadRx()
-	if rx.subsMarker.MatchString(text) && !rx.audioNote.MatchString(text) {
+	if m := rx.flagSubs.FindStringSubmatch(text); m != nil {
+		langs, _ := readFlags(m[1])
+		return langs
+	}
+	langs, n := readFlags(text)
+	multi := rx.multiAudio.MatchString(text)
+	switch {
+	case rx.subsMarker.MatchString(text) && !multi && (n > 2 || !rx.audioNote.MatchString(text)):
+		return nil
+	case n > maxAudioFlags && !multi:
 		return nil
 	}
-	var out []string
+	return langs
+}
+
+// maxAudioFlags is the most flags taken for audio when nothing says so. A
+// streaming service's subtitles come to 24 or more.
+const maxAudioFlags = 12
+
+// readFlags is the languages of the flags in text, and how many flags it has.
+// 💃 is how addons show Latin American Spanish.
+func readFlags(text string) (langs []string, n int) {
 	rs := []rune(text)
-	for i := 0; i+1 < len(rs); i++ {
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == '💃' {
+			langs = append(langs, "mx")
+			n++
+			continue
+		}
+		if i+1 == len(rs) {
+			break
+		}
 		a, b := rs[i]-0x1F1E6, rs[i+1]-0x1F1E6
 		if a < 0 || a > 25 || b < 0 || b > 25 {
 			continue
 		}
 		if code := string([]rune{'a' + a, 'a' + b}); code != "gb" && code != "us" {
-			out = append(out, code)
+			langs = append(langs, code)
 		}
+		n++
 		i++
 	}
-	return mergeLangs(out)
+	return mergeLangs(langs), n
 }
 
 // WithLangs adds languages read from elsewhere, such as the stream's flags.

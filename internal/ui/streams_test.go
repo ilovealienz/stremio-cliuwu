@@ -1,9 +1,14 @@
 package ui
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"stremio-cliuwu/internal/player"
@@ -232,4 +237,59 @@ func TestWatchedFromStreamListKeepsNextUp(t *testing.T) {
 	if n := store.LoadHistory().Items[0].EpisodeTotal; n != 12 {
 		t.Fatalf("season of %d", n)
 	}
+}
+
+// The subtitle list can outlive mpv. That isn't the subtitle's fault.
+func TestSubtitlesWithNothingPlaying(t *testing.T) {
+	smokeApp(t, 100, 30)
+	s := newSubsScreen("Film", stremio.SubsQuery{VideoID: "tt100"}, nil)
+	s.SetSize(100, 28)
+	s.Update(subsLoadedMsg{id: s.id, subs: []stremio.Subtitle{{ID: "1", URL: "http://x/1.srt", Lang: "eng"}}})
+	_, cmd := s.Update(key("enter"))
+	if cmd == nil {
+		t.Fatal("no answer")
+	}
+	if m, ok := cmd().(toastMsg); !ok || m.text != "nothing is playing" {
+		t.Fatalf("%+v", m)
+	}
+}
+
+// R asks for the subtitles afresh: what an addon no longer lists goes, and
+// what came with the stream stays.
+func TestSubtitleRefetchReplaces(t *testing.T) {
+	smokeApp(t, 100, 30)
+	stremio.ClearCaches()
+	n := 0
+	stremio.HTTPClient.Transport = answer(func() any {
+		n++ // a new link each time, as signed ones are
+		return map[string]any{"subtitles": []any{map[string]any{"id": "1", "url": fmt.Sprint("http://x/1.srt?sig=", n), "lang": "eng"}}}
+	})
+	s := newSubsScreen("Film", stremio.SubsQuery{MediaType: "movie", VideoID: "tt100"},
+		[]stremio.Subtitle{{URL: "http://x/own.srt", Lang: "eng"}})
+	s.SetSize(100, 28)
+	load := func(cmd tea.Cmd) {
+		t.Helper()
+		for _, c := range cmd().(tea.BatchMsg) {
+			if m, ok := c().(subsLoadedMsg); ok {
+				s.Update(m)
+			}
+		}
+		if len(s.subs) != 2 {
+			t.Fatalf("%+v", s.subs)
+		}
+	}
+	load(s.Init())
+	_, cmd := s.Update(key("R"))
+	load(cmd)
+	if n != 2 {
+		t.Fatalf("asked %d times", n)
+	}
+}
+
+type answer func() any
+
+func (a answer) RoundTrip(*http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	json.NewEncoder(rec).Encode(a())
+	return rec.Result(), nil
 }

@@ -154,7 +154,11 @@ func resumeSub(name, ep, title, detail string, w int) string {
 func (s *menuScreen) Footer() string {
 	pairs := [][2]string{{"enter", "open"}}
 	if n := s.panel.Count(); n > 0 && s.panel.On() {
-		pairs = append(pairs, [2]string{fmt.Sprintf("1-%d", min(n, 9)), "resume from the panel"})
+		keys := "1"
+		if n > 1 {
+			keys = fmt.Sprintf("1-%d", min(n, 9))
+		}
+		pairs = append(pairs, [2]string{keys, "resume from the panel"})
 	}
 	pairs = append(pairs, [2]string{"i", "toggle panel"}, [2]string{"ctrl+q", "quit"})
 	return keyHint(pairs...)
@@ -191,10 +195,7 @@ func (s *menuScreen) rebuild() {
 	if c := s.resume; c != nil {
 		e := c.Entry
 
-		ep := ""
-		if e.Episode > 0 {
-			ep = stremio.FmtEp(e.Season, e.Episode, e.VideoID)
-		}
+		ep := epNumber(e)
 
 		label := "continue"
 		var detail string
@@ -411,11 +412,9 @@ func (s *menuScreen) View() string {
 func resumeScreen(e store.HistoryEntry) screen {
 	m := stremio.Meta{ID: e.ID, Type: e.Type, Name: e.Name, Year: e.Year, Source: e.Source, Base: e.Base}
 
-	// Episode number, not season: a special sits in season 0 and would
-	// otherwise be resumed as if it were a film.
-	if e.Type == "series" && (e.Episode > 0 || e.Season > 0) {
+	if e.Type == "series" && !e.IsFilm() {
 		s := newSeasonScreen(m, e.Season)
-		s.autoEpisode = e.Episode
+		s.autoOpen, s.autoEpisode = true, e.Episode
 		s.autoResume = e.Position
 		return s
 	}

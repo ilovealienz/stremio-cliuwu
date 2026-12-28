@@ -2,6 +2,7 @@ package ui
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,8 @@ type autoPickMsg struct {
 	prev   player.PlayRequest
 	target store.StreamTarget
 	pick   stremio.Stream
-	why    string // no pick because of this; "" when there is one
+	others []stremio.Stream // to try next if the pick doesn't load
+	why    string           // no pick because of this; "" when there is one
 }
 
 // autoFetch loads the streams for the episode after prev, retrying like the
@@ -48,8 +50,30 @@ func autoFetch(prev player.PlayRequest, patient bool) tea.Cmd {
 			streams, failed = retry(addons, t.MediaType, t.FetchID())
 		}
 		st, why := pickWhy(streams, prev, cfg)
-		return autoPickMsg{prev: prev, target: t, pick: st, why: why}
+		m := autoPickMsg{prev: prev, target: t, pick: st, why: why}
+		if why == "" && cfg.RetryLoads {
+			m.others = runnersUp(streams, st, prev, cfg)
+		}
+		return m
 	}
+}
+
+// runnersUp is what autoplay would pick with st gone, and again with that
+// gone. Copies of a file already tried are left out: they'd fail alike.
+func runnersUp(streams []stremio.Stream, st stremio.Stream, prev player.PlayRequest, cfg store.Config) []stremio.Stream {
+	var out []stremio.Stream
+	for len(out) < 2 {
+		name := stremio.ReleaseName(st)
+		streams = slices.DeleteFunc(slices.Clone(streams), func(o stremio.Stream) bool {
+			return o.URL == st.URL || name != "" && stremio.ReleaseName(o) == name
+		})
+		var why string
+		if st, why = pickWhy(streams, prev, cfg); why != "" {
+			break
+		}
+		out = append(out, st)
+	}
+	return out
 }
 
 func hasPlayable(streams []stremio.Stream) bool {
@@ -306,6 +330,23 @@ func better(a, b [10]bool) bool {
 	return false
 }
 
+// request is the pick, with the others behind it.
+func (m autoPickMsg) request() player.PlayRequest {
+	of := func(st stremio.Stream) player.PlayRequest {
+		req := playRequest(m.target, st, 0)
+		req.Filter, req.AddonTab = m.prev.Filter, m.prev.AddonTab
+		return req
+	}
+	req := of(m.pick)
+	for _, st := range m.others {
+		o := of(st)
+		// The episode after goes by the pick again, not by its stand-in.
+		o.BingeGroup, o.Release, o.Langs, o.Addon, o.Size = req.BingeGroup, req.Release, req.Langs, req.Addon, req.Size
+		req.Others = append(req.Others, o)
+	}
+	return req
+}
+
 // autoPicked queues the pick, or falls back to opening the list.
 func (a *app) autoPicked(m autoPickMsg) tea.Cmd {
 	if !ctx.cfg.Autoplay {
@@ -314,10 +355,7 @@ func (a *app) autoPicked(m autoPickMsg) tea.Cmd {
 	if m.why != "" {
 		return a.advanceTo(m.prev, "autoplay: "+m.why+" — next up ")
 	}
-	req := playRequest(m.target, m.pick, 0)
-	req.Filter, req.AddonTab = m.prev.Filter, m.prev.AddonTab
-
-	queued, started := ctx.player.QueueAuto(req, m.prev.VideoID)
+	queued, started := ctx.player.QueueAuto(m.request(), m.prev.VideoID)
 	if !queued {
 		return nil // something else is lined up, or you cleared it
 	}

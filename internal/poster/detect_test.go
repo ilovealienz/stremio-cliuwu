@@ -2,6 +2,7 @@ package poster
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -51,6 +52,20 @@ func TestOpenURLWebOnly(t *testing.T) {
 	for _, u := range []string{"file:///etc/passwd", "/home/x/run.sh", "smb://host/share", "javascript:alert(1)", "C:\\x.exe"} {
 		if OpenURL(u) == nil {
 			t.Errorf("%q was opened", u)
+		}
+	}
+}
+
+func TestOpenedReportsFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	if opened(exec.Command("sh", "-c", "exit 3")) == nil {
+		t.Error("no browser, but it said it opened")
+	}
+	for _, s := range []string{"exit 0", "sleep 3"} {
+		if err := opened(exec.Command("sh", "-c", s)); err != nil {
+			t.Errorf("%s: %v", s, err)
 		}
 	}
 }

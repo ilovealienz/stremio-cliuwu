@@ -16,12 +16,12 @@ func SetOwner(tag string) { owner.Store(&tag) }
 // them from now on. What isn't saved yet is saved first, and if it can't be,
 // nothing changes.
 func Open(dir, tag string) error {
-	favMu.Lock()
-	defer favMu.Unlock()
 	hist.writeMu.Lock()
 	defer hist.writeMu.Unlock()
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
+	favMu.Lock()
+	defer favMu.Unlock()
 	if p := profile.Load(); p != nil && *p != dir || p == nil && dir != "" {
 		if hist.dirty && hist.loaded {
 			b, err := json.Marshal(hist.data)
@@ -43,10 +43,9 @@ func Open(dir, tag string) error {
 
 // Retag moves what is tagged old, the owner included, to new.
 func Retag(old, new string) error {
-	favMu.Lock()
-	defer favMu.Unlock()
 	hist.mu.Lock()
 	hist.load()
+	favMu.Lock()
 	for _, sh := range hist.data.Shows {
 		if sh.Acc == old {
 			sh.Acc = new
@@ -65,16 +64,19 @@ func Retag(old, new string) error {
 		SetOwner(new)
 	}
 	hist.mu.Unlock()
+	var err error
 	if n > 0 {
-		if err := saveFavs(fl); err != nil {
-			return err
-		}
+		err = saveFavs(fl)
+	}
+	favMu.Unlock()
+	if err != nil {
+		return err
 	}
 	return hist.Flush()
 }
 
-// mixed tags a title with history from more than one account, or from one
-// and from signed out: it belongs to none, so no sign-out removes it.
+// mixed tags a title with history from more than one account: it belongs to
+// none, so no sign-out removes it.
 const mixed = "-"
 
 func curOwner() string {
@@ -83,6 +85,9 @@ func curOwner() string {
 	}
 	return ""
 }
+
+// all reports a title that is only tag's, with nothing watched signed out.
+func (sh *showState) all(tag string) bool { return sh.Acc == tag && sh.Out == 0 }
 
 // AccountTitles counts the titles and favourites tagged with an account
 // that it can hold: synced reports the ids it can.
@@ -94,7 +99,7 @@ func AccountTitles(tag string, synced func(string) bool) int {
 	hist.mu.Lock()
 	hist.load()
 	for id, sh := range hist.data.Shows {
-		if sh.Acc == tag && synced(id) {
+		if sh.all(tag) && synced(id) {
 			ids[id] = true
 		}
 	}
@@ -123,7 +128,7 @@ func DropAccount(tag string, synced func(string) bool) {
 	hist.load()
 	gone := map[string]bool{}
 	for id, sh := range hist.data.Shows {
-		if sh.Acc == tag && synced(id) {
+		if sh.all(tag) && synced(id) {
 			gone[id] = true
 			delete(hist.data.Shows, id)
 		}

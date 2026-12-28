@@ -2,10 +2,12 @@ package player
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -92,12 +94,15 @@ func isErrorClip(req *PlayRequest, dur float64) bool {
 }
 
 // record saves progress for req, unless there's nothing to save or the file
-// is a status clip. final is a stop or a switch to another file.
-func record(req *PlayRequest, st State, final bool) {
+// is a status clip. final is a stop or a switch to another file. History only
+// gets a place that moved: while paused it can be changed by hand.
+func record(req *PlayRequest, st State, moved, final bool) {
 	if req == nil || st.Duration <= 0 || st.Pos <= 0 || isErrorClip(req, st.Duration) {
 		return
 	}
-	store.UpdatePosition(req.VideoID, st.Pos, st.Duration)
+	if moved {
+		store.UpdatePosition(req.VideoID, st.Pos, st.Duration)
+	}
 	account.Progress(req.track, st.Pos, st.Duration, final)
 }
 
@@ -111,9 +116,11 @@ func (p *Player) record(req *PlayRequest, st State, final bool) {
 	if final {
 		p.over = req
 	}
+	moved := p.saved != req || p.savedPos != st.Pos
+	p.saved, p.savedPos = req, st.Pos
 	p.mu.Unlock()
 	if !over {
-		record(req, st, final)
+		record(req, st, moved, final)
 	}
 }
 
@@ -170,7 +177,11 @@ type PlayRequest struct {
 	// A debrid link can fail once and work the second time.
 	Retry bool
 
-	track account.Track // set by play
+	// The next best streams, tried in turn when autoplay's pick doesn't load.
+	Others []PlayRequest
+
+	retried bool          // loaded in place of one that failed
+	track   account.Track // set by play
 
 	// How the stream was picked, so autoplay can pick the next one the same way.
 	BingeGroup string
@@ -203,15 +214,20 @@ type Player struct {
 	recMu sync.Mutex   // one save at a time, so a late one can't follow the last
 	over  *PlayRequest // the request whose last position is saved
 
+	saved    *PlayRequest // the request saved last, and where it was
+	savedPos float64
+
 	queued     *PlayRequest // plays automatically when the current file ends
 	noAuto     bool         // up next was cleared by hand; autoplay leaves it empty
 	ended      bool         // the current file played to the end with nothing queued
+	again      *PlayRequest // the request that failed, until its retry starts
 	replacing  bool         // suppress the end-file/stop that a replace generates
 	prefetched bool         // next episode already surfaced for this request
 	historied  bool         // written to history; waits until the file proves not to be a status clip
 	clip       bool         // the file was found to be a status clip
 	seekTo     float64      // pending resume seek, applied on file-loaded
 	restarted  bool         // playback has started on the current file
+	slang      string       // the subtitle languages this mpv was given
 	kindSent   bool         // the kind's mpv command has gone to this mpv window
 	lastSave   time.Time    // throttles history writes
 	lastEmit   int          // last whole second pushed to the UI
@@ -347,7 +363,10 @@ func (p *Player) AddSubtitle(url, title, lang string) tea.Cmd {
 		// Generous: mpv downloads the file before it answers, and some
 		// subtitle hosts are slow enough that four seconds is a false
 		// negative rather than a failure.
-		_, err := p.commandWait(30*time.Second, "sub-add", url, "select", title, lang)
+		//
+		// "cached" goes back to a track already added, where "select" adds
+		// it a second time.
+		_, err := p.commandWait(30*time.Second, "sub-add", url, "cached", title, lang)
 		return SubtitleAddedMsg{URL: url, Title: title, Err: err}
 	}
 }
@@ -386,7 +405,8 @@ func (p *Player) connect() error {
 	p.waitClosed()
 	c := dialRunning()
 	if c == nil {
-		if err := p.spawn(); err != nil {
+		died, err := p.spawn()
+		if err != nil {
 			return err
 		}
 		deadline := time.Now().Add(8 * time.Second)
@@ -394,7 +414,11 @@ func (p *Player) connect() error {
 			if c = ipcDial(); c != nil {
 				break
 			}
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case err := <-died:
+				return fmt.Errorf("mpv closed right away (%w) — try running it in a terminal", err)
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 		if c == nil {
 			return errors.New("mpv started but its IPC socket never appeared")
@@ -472,7 +496,8 @@ func (p *Player) pollPos(c net.Conn) {
 	}
 }
 
-func (p *Player) spawn() error {
+// spawn starts mpv. The channel gets the error of one that failed.
+func (p *Player) spawn() (<-chan error, error) {
 	if runtime.GOOS != "windows" {
 		os.MkdirAll(filepath.Dir(socketPath()), 0700)
 		os.Remove(socketPath())
@@ -485,6 +510,10 @@ func (p *Player) spawn() error {
 	if bin == "" {
 		bin = "mpv"
 	}
+	// The path is kept from the first start, and mpv can have moved since.
+	if _, err := exec.LookPath(bin); errors.Is(err, fs.ErrNotExist) {
+		bin = cmp.Or(store.DetectMpv(), bin)
+	}
 
 	args := []string{
 		"--idle=yes",
@@ -495,24 +524,29 @@ func (p *Player) spawn() error {
 		"--no-terminal",
 		"--input-ipc-server=" + socketPath(),
 	}
-	if cfg.SubtitleLang != "" {
-		args = append(args, "--slang="+langList(cfg.SubtitleLang))
+	slang := langList(cfg.SubtitleLang)
+	if slang != "" {
+		args = append(args, "--slang="+slang)
 	}
 
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("couldn't start mpv (%s): %w", bin, err)
+		return nil, fmt.Errorf("couldn't start mpv (%s): %w", bin, err)
 	}
 	exited := make(chan struct{})
 	p.mu.Lock()
 	p.exited = exited
+	p.slang = slang
 	p.mu.Unlock()
+	died := make(chan error, 1)
 	go func() {
-		cmd.Wait() // don't leave a zombie
+		if err := cmd.Wait(); err != nil {
+			died <- err
+		}
 		close(exited)
 	}()
-	return nil
+	return died, nil
 }
 
 // waitClosed lets an mpv that's closing finish. It stops answering well before
@@ -627,7 +661,7 @@ func mpvTitle(req PlayRequest) string {
 
 	switch mode {
 	case "formatted":
-		if e.Episode > 0 {
+		if !e.IsFilm() {
 			out := fmt.Sprintf("%s - %s", e.Name, stremio.FmtEp(e.Season, e.Episode, e.VideoID))
 			// Only when the addon has a real one. Some fill the field with
 			// "Episode #29.1", which says nothing the number has not.
@@ -650,7 +684,7 @@ func mpvTitle(req PlayRequest) string {
 		"year":  e.Year,
 		"show":  e.Name,
 	}
-	if e.Episode > 0 {
+	if !e.IsFilm() {
 		vals["season"] = fmt.Sprintf("%02d", e.Season)
 		vals["episode"] = fmt.Sprintf("%02d", e.Episode)
 		if e.EpTitle != "" {
@@ -797,7 +831,7 @@ func (p *Player) property(name string, data any, asked *PlayRequest) {
 	over := p.now != nil && p.over == p.now
 	p.state.ErrorClip = !over && isErrorClip(p.now, p.state.Duration)
 	var again *PlayRequest
-	if p.state.ErrorClip && !p.replacing {
+	if p.state.ErrorClip && !p.replacing && !p.waiting() {
 		if again = p.takeRetry(); again == nil {
 			p.markErrorClip()
 		}
@@ -922,6 +956,10 @@ func (p *Player) takeHistory() bool {
 
 func (p *Player) onFileLoaded() {
 	p.mu.Lock()
+	if p.waiting() {
+		p.mu.Unlock()
+		return
+	}
 	p.replacing = false
 	p.state.Loading = false
 	seek := p.seekTo
@@ -986,6 +1024,10 @@ func (p *Player) replayed(req *PlayRequest) {
 
 func (p *Player) onEndFile(reason string) {
 	p.mu.Lock()
+	if p.waiting() {
+		p.mu.Unlock()
+		return
+	}
 	// A `loadfile ... replace` makes mpv emit end-file/stop for the outgoing
 	// file. That is bookkeeping, not the end of playback — ignore it.
 	if p.replacing {
@@ -1119,21 +1161,60 @@ func (p *Player) endEarly(req PlayRequest, pos float64) {
 	p.emit(StateMsg{State: p.State()}) // screens re-read the saved position
 }
 
-// takeRetry returns the current request to load again, once. Callers hold
-// the lock.
+// retryWait is how long a failed link is left before it's tried again: a
+// debrid service that wasn't ready often is a few seconds later.
+var retryWait = 3 * time.Second
+
+// waiting reports whether the current request failed and what replaces it
+// hasn't started. Callers hold the lock.
+func (p *Player) waiting() bool { return p.now != nil && p.again == p.now }
+
+// takeRetry returns what to load after a failure: the same request, once,
+// then for an autoplay pick the next best streams. Callers hold the lock.
 func (p *Player) takeRetry() *PlayRequest {
-	if p.now == nil || !p.now.Retry || !p.cfg.RetryLoads {
+	if p.now == nil || !p.cfg.RetryLoads {
 		return nil
 	}
-	p.now.Retry = false
-	p.replacing = true // the clip's events until then aren't the end of anything
 	req := *p.now
+	switch {
+	case req.Retry:
+		req.Retry = false
+	case len(req.Others) > 0 && p.cfg.Autoplay:
+		req = p.now.Others[0]
+		req.Others = p.now.Others[1:]
+		req.Auto = true
+	default:
+		return nil
+	}
+	req.retried = true
+	p.again = p.now
+	p.replacing = true // the clip's events until then aren't the end of anything
 	return &req
 }
 
+// retry loads req in place of the request that failed, unless something else
+// was picked or mpv was closed in the meantime.
 func (p *Player) retry(req PlayRequest) {
+	p.mu.Lock()
+	failed := p.again
+	p.mu.Unlock()
+	if failed == nil {
+		return
+	}
+	if req.URL != failed.URL {
+		p.emit(NoticeMsg{Text: "didn't load — trying another stream"})
+		p.start(req)
+		return
+	}
 	p.emit(NoticeMsg{Text: "didn't load — trying once more"})
-	p.start(req)
+	time.AfterFunc(retryWait, func() {
+		p.mu.Lock()
+		same := p.now == failed
+		p.mu.Unlock()
+		if same {
+			p.start(req)
+		}
+	})
 }
 
 // markErrorClip drops anything queued behind a status clip, once per file.
@@ -1182,8 +1263,10 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 	p.historied = false
 	p.clip = false
 	p.restarted = false
-	p.queued = nil // choosing something now supersedes whatever was lined up
-	p.noAuto = false
+	if !req.retried {
+		p.queued = nil // choosing something now supersedes whatever was lined up
+		p.noAuto = false
+	}
 	p.ended = false
 	req.track = account.TrackFor(req.Entry.ID, req.Entry.Name, req.MediaType, req.VideoID, req.Queue)
 	p.now = &req
@@ -1193,6 +1276,9 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 		Loading: true,
 		Label:   req.Label,
 		VideoID: req.VideoID,
+	}
+	if p.queued != nil {
+		p.state.NextLabel = p.queued.Label
 	}
 	if req.Queue != nil {
 		p.state.QueuePos = req.Queue.Index + 1
@@ -1211,6 +1297,7 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 		p.command("set_property", "force-media-title", "")
 	}
 
+	p.setLangs()
 	if err := p.load(req); err != nil {
 		p.mu.Lock()
 		p.replacing = false
@@ -1219,6 +1306,18 @@ func (p *Player) play(req PlayRequest) tea.Msg {
 		return ErrMsg{Err: err}
 	}
 	return StateMsg{State: st}
+}
+
+// setLangs passes on a subtitle language changed since mpv was opened.
+func (p *Player) setLangs() {
+	p.mu.Lock()
+	want := langList(p.cfg.SubtitleLang)
+	changed := want != p.slang
+	p.slang = want
+	p.mu.Unlock()
+	if changed {
+		p.command("set_property", "slang", want)
+	}
 }
 
 // load replaces the file in mpv. Headers go with the file, so the next one

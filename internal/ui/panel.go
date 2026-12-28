@@ -64,10 +64,6 @@ type panelAction struct {
 	open func() screen
 }
 
-// isFilm tells a film from an episode. Season 0 alone doesn't: it's also the
-// specials season.
-func isFilm(e store.HistoryEntry) bool { return e.Season <= 0 && e.Episode <= 0 }
-
 func newContinuePanel() continuePanel { return continuePanel{} }
 
 func (p *continuePanel) On() bool { return p.on }
@@ -162,7 +158,7 @@ func FetchTargetInfo(e store.HistoryEntry) tea.Cmd {
 		}
 
 		// A film has no episode to look up; it's the meta object itself.
-		if isFilm(e) {
+		if e.IsFilm() {
 			d, ok := stremio.GetMetaDetail(addons, "movie", e.ID, "")
 			if !ok {
 				return targetInfoMsg{}
@@ -293,15 +289,10 @@ func (p *continuePanel) View() string {
 			status = accent(fmt.Sprintf("%3.0f%%", pos/dur*100))
 		}
 
-		ep := ""
-		if e.Episode > 0 {
-			ep = stremio.FmtEp(e.Season, e.Episode, e.VideoID)
-		}
-
 		entry := e
 		lines = append(lines, p.row(
 			num(func() screen { return resumeScreen(entry) }),
-			bold(e.Name), ep, status))
+			bold(e.Name), epNumber(e), status))
 	}
 
 	// ── recently watched ──────────────────────────────────────────────────
@@ -311,11 +302,7 @@ func (p *continuePanel) View() string {
 			if room() <= 1 {
 				break
 			}
-			ep := ""
-			if e.Episode > 0 {
-				ep = stremio.FmtEp(e.Season, e.Episode, e.VideoID)
-			}
-			lines = append(lines, p.row("", grey(e.Name), ep, good("   ✓")))
+			lines = append(lines, p.row("", grey(e.Name), epNumber(e), good("   ✓")))
 		}
 	}
 
@@ -363,7 +350,7 @@ func (p *continuePanel) episodeBlock(e store.HistoryEntry, budget int) []string 
 	// A film: title, the facts line, genres, synopsis. Everything the info
 	// panel shows down to the summary, and nothing after it — cast and
 	// awards are for when you've gone looking, not for a glance.
-	if isFilm(e) {
+	if e.IsFilm() {
 		d := p.epMovie
 		if p.epKey != targetKey(e) {
 			d = stremio.MetaDetail{} // fetch hasn't landed, or is for something else
@@ -408,8 +395,8 @@ func (p *continuePanel) episodeBlock(e store.HistoryEntry, budget int) []string 
 		return out
 	}
 
-	if e.Episode > 0 {
-		out = append(out, stKey.Render(stremio.FmtEp(e.Season, e.Episode, e.VideoID)))
+	if ep := epNumber(e); ep != "" {
+		out = append(out, stKey.Render(ep))
 	}
 
 	title := e.EpTitle
@@ -458,13 +445,13 @@ func (p *continuePanel) statsLines() []string {
 
 	var parts []string
 	if st.Episodes > 0 {
-		parts = append(parts, fmt.Sprintf("%d episodes", st.Episodes))
+		parts = append(parts, plural(st.Episodes, "episode"))
 	}
 	if st.Films > 0 {
-		parts = append(parts, fmt.Sprintf("%d films", st.Films))
+		parts = append(parts, plural(st.Films, "film"))
 	}
 	if st.Shows > 0 {
-		parts = append(parts, fmt.Sprintf("%d shows", st.Shows))
+		parts = append(parts, plural(st.Shows, "show"))
 	}
 	if len(parts) == 0 {
 		return nil

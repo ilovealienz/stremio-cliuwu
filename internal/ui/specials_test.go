@@ -10,6 +10,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/account"
+	"stremio-cliuwu/internal/store"
 	"stremio-cliuwu/internal/stremio"
 )
 
@@ -147,7 +149,9 @@ func TestSpecialsCatchUpOnReturn(t *testing.T) {
 // at the end, which opens an episode list of just those.
 func TestSpecialsWithoutKitsuEntry(t *testing.T) {
 	specialsSetup(t)
-	s := newSpecialsScreen(stremio.Meta{ID: "tt9", Name: "An Anime"}, specialsFixture(3))
+	sm := specialsFixture(3)
+	sm.Videos = append(sm.Videos, stremio.Video{ID: "tt9:1:1", Season: 1, Episode: 1})
+	s := newSpecialsScreen(stremio.Meta{ID: "tt9", Name: "An Anime"}, sm)
 	s.SetSize(80, 24)
 	if len(s.groups) != 3 || len(s.list.items) != 4 || !strings.Contains(s.View(), "other specials") {
 		t.Fatalf("%d groups, %d rows:\n%s", len(s.groups), len(s.list.items), s.View())
@@ -163,12 +167,30 @@ func TestSpecialsWithoutKitsuEntry(t *testing.T) {
 	if !ok || es.season != 0 || es.Title() != "other specials" {
 		t.Fatalf("opened %T %+v", push.s, push.s)
 	}
+	es.Update(es.Init()().(tea.BatchMsg)[1]())
 	var eps []int
-	for _, v := range es.sm.Videos {
+	for _, v := range es.eps {
 		eps = append(eps, v.Episode)
 	}
 	if fmt.Sprint(eps) != "[50 51]" {
 		t.Fatalf("episodes %v, want only the two with no kitsu entry", eps)
+	}
+
+	// The account counts by the show's whole list: numbered by these two, the
+	// tick would land on another special.
+	var got account.Track
+	accountMark = func(t account.Track, _ []string, _ bool) { got = t }
+	t.Cleanup(func() { accountMark = account.Mark; store.ClearShow("tt9") })
+	es.list.Focus(0)
+	for _, k := range []string{"w", "W"} {
+		got = account.Track{}
+		es.Update(key(k))
+		if len(got.Videos) != len(s.sm.Videos) || got.Next == "tt9:1:1" {
+			t.Errorf("%s: account got %d of %d episodes, next %q", k, len(got.Videos), len(s.sm.Videos), got.Next)
+		}
+	}
+	if q := es.streamFor(1, 0).(*streamScreen).target.Queue; len(q.All) != len(s.sm.Videos) || q.HasNext() {
+		t.Errorf("played with %d of %d episodes", len(q.All), len(s.sm.Videos))
 	}
 }
 

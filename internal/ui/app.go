@@ -156,7 +156,8 @@ type app struct {
 
 	startup func() tea.Cmd
 
-	reloadGen int // so an older reload finishing late is dropped
+	reloadGen int  // so an older reload finishing late is dropped
+	reloaded  bool // one has finished
 }
 
 func newApp(root screen) *app { return &app{stack: []screen{root}} }
@@ -169,10 +170,42 @@ func (a *app) top() screen { return a.stack[len(a.stack)-1] }
 
 func (a *app) Init() tea.Cmd { return a.top().Init() }
 
+// awayFor without a key counts as having been away. Not every terminal tells
+// when it gets focus.
+const awayFor = 5 * time.Minute
+
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if _, ok := msg.(tea.KeyMsg); ok {
-		lastInput.Store(time.Now().UnixNano())
+	switch m := msg.(type) {
+	case tea.FocusMsg:
+		return a, a.cameBack()
+	case tea.KeyMsg:
+		// Letters that arrive together, typed fast or over a slow link, are
+		// text: "up" isn't the up key. Pasted text is never taken for a key.
+		if m.Type == tea.KeyRunes && len(m.Runes) > 1 && a.top().Typing() {
+			m.Paste = true
+			msg = m
+		}
+		now := time.Now()
+		was := time.Unix(0, lastInput.Swap(now.UnixNano()))
+		if d := now.Sub(was); d < 0 || d > awayFor {
+			// The key first: it was meant for the rows as they were.
+			next, cmd := a.update(msg)
+			return next, tea.Batch(cmd, a.cameBack())
+		}
 	}
+	return a.update(msg)
+}
+
+// cameBack catches up after hours away: dates have moved on, and another
+// device may have been used.
+func (a *app) cameBack() tea.Cmd {
+	if ctx.loading {
+		return nil // just started
+	}
+	return tea.Batch(a.refreshTop(), pullCmd())
+}
+
+func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 
 	case tea.WindowSizeMsg:
@@ -319,7 +352,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, m.s.Init()
 
 	case addonsReadyMsg:
-		if a.reloadGen == 0 { // a reload since launch has newer addons than this
+		if !a.reloaded { // it has newer addons than this
 			ctx.addons = m.Addons
 		}
 		ctx.loading = false
@@ -395,6 +428,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.gen != a.reloadGen {
 			return a, nil
 		}
+		a.reloaded = true
 		ctx.refs, ctx.addons = m.refs, m.addons
 		metaAddons.Store(&m.addons)
 		account.AddonsChanged()
@@ -474,6 +508,9 @@ func (a *app) globalKey(k tea.KeyMsg) (tea.Cmd, bool) {
 		return push(newKeysScreen(a.top().Title(), keys)), true
 
 	case "ctrl+q":
+		if c, ok := a.top().(*confirmScreen); ok && c.title == "quit" {
+			return nil, true // asked already
+		}
 		return quitCmd(), true
 	// Pause and seek are deliberately absent: mpv already owns those, and
 	// having two sets of bindings for the same thing just invites drift.
@@ -607,7 +644,7 @@ func quitCmd() tea.Cmd {
 			noLabel = "stay"
 		}
 	case pending > 0:
-		msg = fmt.Sprintf("quit? %s still downloading — they'll resume next time.", plural(pending, "file"))
+		msg = fmt.Sprintf("quit? %s still downloading — enter on the downloads screen resumes them.", plural(pending, "file"))
 		noLabel = "stay"
 	default:
 		msg = "stop watching and quit?"
@@ -769,7 +806,7 @@ func (a *app) View() string {
 	if c.showPlayer {
 		b.WriteString("\n" + a.playerBar())
 	}
-	return b.String()
+	return dropColour(b.String())
 }
 
 // downloadBar is a single line: enough to know something's happening and

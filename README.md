@@ -181,7 +181,7 @@ same language and audio, then the same quality and group where it can.
 
 It stops at the end of a season unless **continue into next season** is on in
 settings. If nothing in the filtered list fits, it opens the list for you to
-choose.
+choose. If a pick doesn't load even on a second try, it tries the next closest.
 
 ## Heads up
 

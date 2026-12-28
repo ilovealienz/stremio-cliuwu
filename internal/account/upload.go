@@ -53,8 +53,9 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 	for _, l := range parts {
 		id := l.acc
 		ms, has := rows[id]
-		ticks := (l.MovieWatched || len(l.Watched) > 0) && !l.Synced
-		if !has || ms < l.At*1000 || l.Fav && !lib[id] && !slices.ContainsFunc(l.also, func(x string) bool { return lib[x] }) || before == nil && ticks || (whole || before[id] != 0) && l.At*1000 > l.synced(before) {
+		ticks := (l.MovieWatched || len(l.Watched) > 0) && (!l.Synced || len(l.Unsent) > 0)
+		pos := l.Pos > 0 && !l.Synced // the account's may never have been played
+		if !has || ms < l.At*1000 || l.Synced && len(l.Unsent) > 0 || l.Fav && !lib[id] && !slices.ContainsFunc(l.also, func(x string) bool { return lib[x] }) || before == nil && (ticks || pos) || (whole || before[id] != 0) && l.At*1000 > l.synced(before) {
 			todo = append(todo, l)
 		}
 	}
@@ -90,6 +91,8 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 			}
 		}
 		put := map[string]json.RawMessage{}
+		var up []part // with signed-out changes, and since when each went
+		var sinces []int64
 		at := now()
 		still := map[string]store.Local{}
 		for _, l := range store.LocalTitles() {
@@ -100,12 +103,24 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 				continue
 			}
 			id := l.acc
+			out := l.Synced && (before == nil && l.Out > 0 || before[id] != 0 && len(l.Unsent) > 0)
+			if out {
+				after := rows[id]
+				if before != nil {
+					after = l.synced(before)
+				}
+				l.unsent(after / 1000)
+			}
 			since := int64(math.MaxInt64) // not synced since signing in: the account's newer copy wins
 			switch {
+			case out:
+				since = 1 // all that is left of it
 			case before[id] != 0:
 				since = l.synced(before)
 			case built[id] || before == nil && !l.Synced || whole:
 				since = 0 // never synced, or another part of the same anime went first
+			case before == nil && rows[id] != 0 && rows[id] < l.At*1000:
+				since = rows[id] // what went up before that may be unticked there
 			}
 			if _, has := rows[id]; have[id] == nil && (has || hasTitle(key, id)) {
 				left++ // a new item would replace the account's
@@ -125,8 +140,12 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 			case b != nil:
 				have[id], put[id], built[id] = b, b, true
 			}
+			if err == nil && len(l.Unsent) > 0 {
+				up, sinces = append(up, l), append(sinces, since)
+			}
 		}
 		if len(put) == 0 {
+			noteSent(key, up, sinces)
 			return nil
 		}
 		out := make([]json.RawMessage, 0, len(put))
@@ -136,6 +155,7 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 		if err := putItems(key, out, raws); err != nil {
 			return pullErr(key, err)
 		}
+		noteSent(key, up, sinces)
 		n += len(out)
 		return nil
 	}
@@ -181,6 +201,60 @@ func (l *part) keep(still map[string]store.Local) bool {
 	}
 	l.Watched, l.WatchedAt = eps, at
 	return now.ID != "" && (l.Fav || l.MovieWatched || l.Pos > 0 || l.Done || len(eps) > 0)
+}
+
+// unsent leaves only what changed here signed out of the account and never
+// went up, and what changed after the given time, in seconds.
+func (l *part) unsent(after int64) {
+	var eps [][2]int
+	var at []int64
+	var last int64
+	for i, se := range l.Watched {
+		t, ok := l.Unsent[se]
+		if !ok && l.WatchedAt[i] > after {
+			t, ok = l.WatchedAt[i], true
+		}
+		if ok {
+			eps, at = append(eps, se), append(at, l.WatchedAt[i])
+			last = max(last, t)
+		}
+	}
+	l.Watched, l.WatchedAt = eps, at
+	t, ok := l.Unsent[[2]int{l.Season, l.Episode}]
+	l.MovieWatched = l.MovieWatched && (ok || l.MovieAt > after)
+	switch {
+	case ok:
+		last = max(last, t)
+	case l.At > after:
+		last = l.At
+	default:
+		l.LastWatched, l.Pos, l.Done = 0, 0, false
+	}
+	l.At = cmp.Or(last, l.At)
+}
+
+// noteSent has history know which signed-out changes went up.
+func noteSent(key string, ps []part, since []int64) {
+	if !holdKey(key) {
+		return
+	}
+	defer swapMu.RUnlock()
+	n := 0
+	for i, l := range ps {
+		eps := map[[2]int]int64{}
+		for _, se := range append(slices.Clip(l.Watched), [2]int{l.Season, l.Episode}) {
+			if t, ok := l.Unsent[se]; ok && t*1000 > since[i] {
+				eps[se] = t
+			}
+		}
+		if len(eps) > 0 {
+			store.Sent(l.ID, eps)
+			n++
+		}
+	}
+	if n > 0 {
+		store.FlushHistory() // or a crash would have them go again
+	}
 }
 
 // synced is when any of the title's items was last synced: a tick read from
@@ -298,7 +372,7 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 			// Changed on both sides: ticks add up, the last one played resumes.
 			// Never synced and no telling when it was watched: the account's stays.
 			lw := unix(deref(it.st.LastWatched))
-			resume = l.At > lw && (lw > 0 || since > 0)
+			resume = l.At > lw && (lw > 0 || since > 0) || it.unplayed()
 		} else {
 			resume = false
 			l.Watched, l.MovieWatched = nil, false
@@ -326,11 +400,7 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 			s.TimeOffset = 0
 		}
 		if l.Pos > 0 {
-			if it.video() != id {
-				it.moveTo(id)
-			}
-			s.TimeOffset, s.Duration = l.Pos*1000, l.Dur*1000
-			it.head.Temp = it.head.Temp || it.head.Removed
+			it.resume(id, l.Pos, l.Dur)
 		}
 		return it.encode(at)
 	}
@@ -369,11 +439,20 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 		}
 	}
 	if cur != "" && l.Pos > 0 {
-		if it.video() != cur {
-			it.moveTo(cur)
-		}
-		s.TimeOffset, s.Duration = l.Pos*1000, l.Dur*1000
-		it.head.Temp = it.head.Temp || it.head.Removed
+		it.resume(cur, l.Pos, l.Dur)
 	}
 	return it.encode(at)
+}
+
+// resume puts the place at pos of dur seconds in video. One it has already
+// doesn't bring back a title taken out of the Library since.
+func (it *item) resume(video string, pos, dur float64) {
+	s := &it.st
+	if it.video() != video {
+		it.moveTo(video)
+	} else if math.Abs(s.TimeOffset-pos*1000) < 1000 {
+		return
+	}
+	s.TimeOffset, s.Duration = pos*1000, dur*1000
+	it.head.Temp = it.head.Temp || it.head.Removed
 }

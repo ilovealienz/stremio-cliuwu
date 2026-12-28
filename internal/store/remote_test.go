@@ -324,7 +324,7 @@ func TestImdbOpenGoesToAnime(t *testing.T) {
 	AddHistory(HistoryEntry{ID: "kitsu:3", Type: "series", Name: "A", Source: "anime", VideoID: "tt33:1:2", Season: 1, Episode: 2}, 100)
 	AddHistory(HistoryEntry{ID: "tt33", Type: "series", Name: "A", Source: "show", VideoID: "tt33:1:3", Season: 1, Episode: 3}, 100)
 	SetWatchedByEpisode(HistoryEntry{ID: "tt33", Type: "series", Name: "A", Source: "show", VideoID: "tt33:1:4", Season: 1, Episode: 4}, true)
-	SetSeasonWatched(stremio.Meta{ID: "tt33", Name: "A", Type: "series", Source: "show"}, 2, []stremio.Video{{ID: "tt33:2:1", Season: 2, Episode: 1}}, true)
+	SetSeasonWatched(stremio.Meta{ID: "tt33", Name: "A", Type: "series", Source: "show"}, 2, []stremio.Video{{ID: "tt33:2:1", Season: 2, Episode: 1}}, nil, true)
 	if _, ok := hist.data.Shows["tt33"]; ok {
 		t.Fatal("a second title under the imdb id")
 	}
@@ -719,6 +719,19 @@ func TestApplyRemoteNext(t *testing.T) {
 	}
 }
 
+// Part watched here, and only next to watch there: the place stays.
+func TestNextThereKeepsPlaceHere(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{ID: "tt7304", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 2, VideoID: "tt7304:1:2"}, 100)
+	UpdatePosition("tt7304:1:2", 600, 1440)
+	at := time.Now().Unix() + 60
+	ApplyRemote([]Remote{{ID: "tt7304", Name: "Show", Type: "series", Source: "show", At: at, LastWatched: at,
+		VideoID: "tt7304:1:2", Season: 1, Episode: 2, Known: true, Played: true, Start: true}})
+	if p, d, _ := GetPosition("tt7304:1:2"); p != 600 || d != 1440 {
+		t.Errorf("at %v of %v, want 600 of 1440", p, d)
+	}
+}
+
 // History saved before next-up rows is read again from the account.
 func TestOldSyncedReadAgain(t *testing.T) {
 	freshHist(t)
@@ -803,5 +816,45 @@ func TestLibraryChangeKeepsPosition(t *testing.T) {
 	ApplyRemote([]Remote{{ID: "tt1", Type: "movie", At: time.Now().Unix() + 60, Library: true}})
 	if p, d, _ := GetPosition("tt1"); p != 900 || d != 6000 {
 		t.Errorf("at %v of %v, want 900 of 6000", p, d)
+	}
+}
+
+// Paused, the position is saved over and over. That isn't watching it, or
+// what another device did meanwhile would look older.
+func TestPausedIsNotNewer(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{Name: "Film", ID: "tt91", Type: "movie", VideoID: "tt91"}, 300)
+	UpdatePosition("tt91", 600, 6000)
+	then := time.Now().Unix() - 9000
+	hist.data.Shows["tt91"].SeenAt = then
+	hist.data.Shows["tt91"].Eps["0:0"].T = then
+	UpdatePosition("tt91", 600, 6000)
+	ApplyRemote([]Remote{{ID: "tt91", Type: "movie", VideoID: "tt91", At: then + 5000, LastWatched: then + 5000, Pos: 3000, Dur: 6000, Played: true}})
+	if pos, _, _ := GetPosition("tt91"); pos != 3000 {
+		t.Fatalf("at %v, want the other device's 3000", pos)
+	}
+}
+
+// Ticked in one go, a season's episodes share a time: the last one is where
+// the show is, not the one that sorts last as text.
+func TestWholeSeasonTickedEndsOnItsLast(t *testing.T) {
+	freshHist(t)
+	at := time.Now().Unix()
+	eps := map[string]*epState{}
+	for i := 1; i <= 12; i++ {
+		eps[epKey(1, i)] = &epState{W: true, T: at}
+	}
+	hist.mu.Lock()
+	hist.load()
+	hist.data.Shows["tt9"] = &showState{Name: "Show", Type: "series", Eps: eps}
+	hist.mu.Unlock()
+	if l := LocalTitles()[0]; l.Season != 1 || l.Episode != 12 {
+		t.Errorf("at S%dE%d, want S1E12", l.Season, l.Episode)
+	}
+	hist.mu.Lock()
+	eps["10:1"] = &epState{W: true, T: at}
+	hist.mu.Unlock()
+	if l := LocalTitles()[0]; l.Season != 10 || l.Episode != 1 {
+		t.Errorf("at S%dE%d, want S10E1", l.Season, l.Episode)
 	}
 }

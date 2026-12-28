@@ -194,8 +194,8 @@ func (s *specialsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 
 			// The ones with no kitsu entry, as an episode list of their own.
 			if i == len(s.groups) {
-				es := newEpisodeScreen(s.show, stremio.SeriesMeta{Videos: s.loose}, 0)
-				es.title, es.byName = otherSpecials, true
+				es := newEpisodeScreen(s.show, s.sm, 0)
+				es.title, es.byName, es.only = otherSpecials, true, s.loose
 				return s, push(es)
 			}
 			g := s.groups[i]

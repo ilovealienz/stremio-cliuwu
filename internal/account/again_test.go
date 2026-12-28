@@ -98,6 +98,30 @@ func TestDeleteDuringAFailingStop(t *testing.T) {
 	}
 }
 
+// Deleted at its very end, before the player closes it: that isn't playing on.
+func TestDeleteAtTheEnd(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	f.items["tt1"] = accItem("tt1", "series", iso(now().Add(-time.Hour)), `{}`)
+	Progress(tr, 1500, 1500, false)
+	Flush(2 * time.Second)
+	Wipe(tr)
+	advance(time.Hour)
+	Flush(2 * time.Second)
+	n := f.putCount()
+	Finished(tr, 1500)
+	advance(time.Hour)
+	Flush(2 * time.Second)
+	if got := f.putCount(); got != n {
+		t.Errorf("back after the delete: %v", state(f.last(t)))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(plays) != 0 || len(marks) != 0 {
+		t.Errorf("still waiting: %d plays, %d marks", len(plays), len(marks))
+	}
+}
+
 // The next file starts while the last one's push is on the way, and that
 // push then fails: it goes again.
 func TestNextFileDuringAFailingPush(t *testing.T) {
@@ -149,5 +173,41 @@ func TestNextFileDuringAPush(t *testing.T) {
 	Flush(2 * time.Second)
 	if n := f.putCount(); n != 3 {
 		t.Errorf("%d writes, want one for each file", n)
+	}
+}
+
+// Unticked while left paused in the credits: closing it there isn't watching
+// it again, playing on is.
+func TestUntickWhilePaused(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		f := setup(t)
+		tr := show()
+		f.items["tt1"] = accItem("tt1", "series", iso(now().Add(-time.Hour)), `{}`)
+		ticked := func() bool {
+			w, _ := decodeWatched(fmt.Sprint(state(f.last(t))["watched"]), episodeIDs(tr.Videos))
+			return len(w) > 1 && w[1]
+		}
+		Progress(tr, 1450, 1500, false)
+		Flush(2 * time.Second)
+		if !ticked() {
+			t.Fatal("not ticked in the credits")
+		}
+		Mark(tr, []string{tr.VideoID}, false)
+		Flush(2 * time.Second)
+		advance(time.Hour)
+		Progress(tr, 1450, 1500, false)
+		if on {
+			Progress(tr, 1451, 1500, false)
+			Progress(tr, 1451, 1500, true)
+		} else {
+			Progress(tr, 1450, 1500, true)
+		}
+		Flush(2 * time.Second)
+		if ticked() != on {
+			t.Errorf("played on %v: ticked %v", on, ticked())
+		}
+		if playing() || Waiting() != 0 {
+			t.Errorf("played on %v: still playing %v, %d waiting", on, playing(), Waiting())
+		}
 	}
 }

@@ -139,3 +139,37 @@ func TestLostFilesFillAgain(t *testing.T) {
 		}
 	}
 }
+
+// A version from before accounts saves favourites without their stamp. One
+// taken off on another device meanwhile comes off here too, and isn't sent back.
+func TestTakenOffWhileOlderVersionRan(t *testing.T) {
+	f := profileSetup(t)
+	f.set(func() {
+		for _, id := range []string{"tt953", "tt954"} {
+			f.profiles["main"].items[id] = accItem(id, "movie", iso(now()), `{}`)
+		}
+	})
+	if err := SignIn(mainSession(t)); err != nil {
+		t.Fatal(err)
+	}
+	PullNow()
+	path := filepath.Join(store.DataDir(), "favourites.json")
+	b, _ := os.ReadFile(path)
+	b = regexp.MustCompile(`,\s*"(stamp|acc)": [^\n}]+`).ReplaceAll(b, nil)
+	os.WriteFile(path, b, 0600)
+	advance(time.Minute)
+	f.set(func() {
+		f.profiles["main"].items["tt953"] = json.RawMessage(strings.Replace(
+			string(accItem("tt953", "movie", iso(now()), `{}`)), `"removed":false`, `"removed":true`, 1))
+	})
+	forgetSeen(false)
+	if _, _, err := SyncNow(store.LocalTitles(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(favIDs()); got != "[tt954]" {
+		t.Errorf("favourites %s", got)
+	}
+	if n := f.putCount(); n != 0 {
+		t.Errorf("%d writes to the account", n)
+	}
+}

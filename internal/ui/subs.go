@@ -26,6 +26,7 @@ type subsScreen struct {
 	id     poster.AsyncID
 	query  stremio.SubsQuery
 	label  string
+	came   []stremio.Subtitle // with the stream
 	subs   []stremio.Subtitle
 	shown  []int
 	active string // url of the track currently loaded, for the marker
@@ -51,7 +52,7 @@ func newSubsScreen(label string, q stremio.SubsQuery, shipped []stremio.Subtitle
 	}
 
 	return &subsScreen{
-		id: poster.NewAsyncID(), query: q, label: label, subs: shipped, list: l,
+		id: poster.NewAsyncID(), query: q, label: label, came: shipped, subs: shipped, list: l,
 		busy: newBusy("looking for subtitles…"),
 	}
 }
@@ -67,7 +68,7 @@ func (s *subsScreen) SetSize(w, h int) {
 
 func (s *subsScreen) Init() tea.Cmd {
 	id, q, addons, lang := s.id, s.query, ctx.addons, ctx.cfg.SubtitleLang
-	shipped := s.subs
+	shipped := s.came
 
 	return tea.Batch(
 		s.busy.start("looking for subtitles…"),
@@ -248,6 +249,9 @@ func (s *subsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				return s, nil
 			}
 			s.list.ClearNum()
+			if !ctx.player.State().Alive {
+				return s, toastErr("nothing is playing")
+			}
 			sub := s.subs[s.shown[i]]
 
 			// Stays open. The first pick often has the wrong timing, and

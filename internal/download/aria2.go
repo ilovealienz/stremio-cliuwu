@@ -2,6 +2,7 @@ package download
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -111,6 +112,17 @@ var aria2MaxPath = func() int {
 	}
 	return 0
 }()
+
+// aria2Room is the space left at which a download that won't fit stops. On a
+// full disk aria2c can't save its resume file, and the whole partial is lost.
+var aria2Room uint64 = 64 << 20
+
+// lowSpace reports a disk about to fill up before st is done.
+func lowSpace(dir string, st aria2Status) bool {
+	avail, ok := freeSpace(dir)
+	need := uint64(max(st.Total-st.Completed, 0))
+	return ok && (st.Total <= 0 || avail < need) && avail < max(aria2Room, 3*uint64(max(st.Speed, 0)))
+}
 
 // aria2Fits reports whether aria2c can write a download's files.
 func aria2Fits(path string) bool {
@@ -301,7 +313,7 @@ func aria2Error(st aria2Status) error {
 		// often says only "No URI available".
 		return errors.New("the link may have expired — press R on the stream list to refetch")
 	case st.ErrorCode == "9":
-		return errors.New("not enough disk space")
+		return errDiskFull
 	}
 	if msg == "" {
 		msg = "error " + st.ErrorCode
@@ -341,6 +353,9 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		return errHeld
 	}
 	same := ok && ranges && pi.Total == total && (pi.URL == dl.URL || pi.Name != "" && pi.Name == name && total > 0)
+	if fi, err := os.Stat(controlPath(dl.Path)); err == nil && fi.Size() == 0 {
+		same = false // cut short on a full disk
+	}
 	if !same {
 		deleteFiles(dl.Path)
 		pi = partInfo{}
@@ -394,6 +409,7 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		if err != nil {
 			continue // a slow answer; the next tick asks again
 		}
+		st.Total = cmp.Or(st.Total, total)
 		d.mu.Lock()
 		if st.Total > 0 {
 			dl.Total = st.Total
@@ -403,6 +419,12 @@ func (d *Downloader) fetchAria2(dl *Download, bin string) error {
 		d.emit(TickMsg{})
 		if ticks++; ticks%10 == 0 && st.Status == "active" {
 			save(st.Completed) // in step with aria2c's own resume file
+		}
+
+		if st.Status == "active" && lowSpace(filepath.Dir(dl.Path), st) {
+			p.stop()
+			save(st.Completed)
+			return errDiskFull
 		}
 
 		switch st.Status {

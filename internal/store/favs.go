@@ -14,6 +14,11 @@ func LoadFavs() FavouriteList {
 	if readJSON(favsFile(), &fl) != nil {
 		return FavouriteList{Stamp: noFile}
 	}
+	for i := range fl.Items {
+		if fl.Items[i].Type == "anime" { // from an older version; it's a series
+			fl.Items[i].Type = "series"
+		}
+	}
 	return fl
 }
 

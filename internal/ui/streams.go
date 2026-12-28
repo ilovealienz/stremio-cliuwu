@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,11 +76,19 @@ func newStreamScreenFiltered(t store.StreamTarget, filter, chosen string) *strea
 func newStreamScreen(t store.StreamTarget) *streamScreen {
 	l := newList()
 	l.Numbered = true
-	l.Empty = "no playable streams — check your stream addons"
+	l.Empty = noStreams()
 	return &streamScreen{
 		id: poster.NewAsyncID(), target: t, list: l,
 		busy: newBusy("fetching streams…"),
 	}
+}
+
+// noStreams is what an empty list says. A new user has no stream addon yet.
+func noStreams() string {
+	if len(ctx.StreamAddons()) == 0 && !slices.ContainsFunc(ctx.addons, func(a stremio.Addon) bool { return a.Err != nil }) {
+		return "none of your addons has streams — press A on the main menu to add one"
+	}
+	return "no playable streams — check your stream addons"
 }
 
 func (s *streamScreen) Init() tea.Cmd { return s.load() }
@@ -561,6 +570,7 @@ func (s *streamScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		s.retrying = false
 		s.busy.stop()
 		s.loaded = true
+		s.list.Empty = noStreams()
 
 		s.streams = stremio.SortStreams(playable, ctx.cfg.PreferredQuality, ctx.cfg.CachedFirst)
 		s.collectProviders()

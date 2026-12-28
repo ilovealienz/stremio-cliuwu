@@ -71,7 +71,7 @@ func FuzzHistoryFile(f *testing.F) {
 		AddHistory(e, 100)
 		UpdatePosition("tt1:1:1", 5, 100)
 		ToggleWatchedByEpisode(e)
-		SetSeasonWatched(stremio.Meta{ID: "tt1"}, 1, []stremio.Video{{ID: "tt1:1:1", Season: 1, Episode: 1}}, true)
+		SetSeasonWatched(stremio.Meta{ID: "tt1"}, 1, []stremio.Video{{ID: "tt1:1:1", Season: 1, Episode: 1}}, nil, true)
 		ClearHistoryEntry(e)
 		ClearShow("tt1")
 		FlushHistory() // a timed flush landing in the next run would hide its file

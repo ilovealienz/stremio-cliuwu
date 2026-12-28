@@ -88,3 +88,45 @@ func TestSeasonMarkSkipsUnaired(t *testing.T) {
 		t.Error("a season that hasn't aired was marked")
 	}
 }
+
+// A show opens on the season you're in, not on its specials.
+func TestSeasonListStartsWhereYouAre(t *testing.T) {
+	saved := ctx
+	t.Cleanup(func() { ctx = saved })
+	ctx = &appCtx{cfg: &store.Config{}, player: player.New(store.Config{})}
+	savedCfg := store.CfgNow()
+	t.Cleanup(func() { store.UseConfig(savedCfg) })
+	store.UseConfig(store.Config{HistoryMax: 50})
+	m := stremio.Meta{ID: "tt92", Name: "Show", Type: "series"}
+	t.Cleanup(func() { store.ClearShow(m.ID) })
+
+	var vs []stremio.Video
+	bySeason := map[int][]stremio.Video{}
+	for season := range 4 {
+		for e := 1; e <= 2; e++ {
+			v := stremio.Video{ID: fmt.Sprintf("tt92:%d:%d", season, e), Season: season, Episode: e}
+			vs, bySeason[season] = append(vs, v), append(bySeason[season], v)
+		}
+	}
+	want := func(when string, season int, seasons ...int) {
+		t.Helper()
+		s := newSeasonScreen(m, noSeason)
+		s.SetSize(100, 30)
+		s.Update(seriesMetaMsg{id: s.id, sm: stremio.SeriesMeta{Videos: vs}, seasons: seasons})
+		if got := seasons[s.list.Selected()]; got != season {
+			t.Errorf("%s: on season %d, want %d", when, got, season)
+		}
+	}
+	want("never opened", 1, 0, 1, 2, 3)
+	want("only specials", 0, 0)
+	store.SetSeasonWatched(m, 1, bySeason[1], nil, true)
+	want("season 1 watched", 2, 0, 1, 2, 3)
+
+	store.AddHistory(store.HistoryEntry{ID: m.ID, Name: m.Name, Type: "series", Season: 3, Episode: 1, VideoID: "tt92:3:1"}, 100)
+	store.UpdatePosition("tt92:3:1", 600, 1440)
+	want("part way into season 3", 3, 0, 1, 2, 3)
+	for season := range 4 {
+		store.SetSeasonWatched(m, season, bySeason[season], nil, true)
+	}
+	want("all watched", 1, 0, 1, 2, 3)
+}

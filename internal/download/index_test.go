@@ -1,9 +1,12 @@
 package download
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"stremio-cliuwu/internal/store"
@@ -71,6 +74,34 @@ func TestStateNames(t *testing.T) {
 	for s, want := range map[State]string{Queued: "queued", Active: "downloading", Done: "done", Failed: "failed", Cancelled: "cancelled"} {
 		if s.String() != want {
 			t.Errorf("%d = %q", s, s.String())
+		}
+	}
+}
+
+// Two saves at once: the one with the older list mustn't be written last.
+func TestSavesAtOnceKeepEveryDownload(t *testing.T) {
+	freshState(t)
+	dir := t.TempDir()
+	for n := range 100 {
+		d := New()
+		d.running = true // nothing is fetched
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				name := fmt.Sprintf("%d-%d.mkv", n, i)
+				d.Add(name, "http://x.test/"+name, filepath.Join(dir, name), Source{})
+			}()
+		}
+		wg.Wait()
+		var idx downloadIndex
+		b, err := os.ReadFile(store.DownloadsFile())
+		if err == nil {
+			err = json.Unmarshal(b, &idx)
+		}
+		if err != nil || len(idx.Items) != 4 {
+			t.Fatalf("round %d: %d of 4 downloads saved, %v", n, len(idx.Items), err)
 		}
 	}
 }

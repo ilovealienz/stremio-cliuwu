@@ -222,3 +222,10 @@ func TestScanLeavesRunningSidecar(t *testing.T) {
 		t.Fatal("scan deleted a running download's sidecar")
 	}
 }
+
+// A resume after a network change must not go out on the dead connection.
+func TestDeadConnectionsArePinged(t *testing.T) {
+	if downloadClient.Transport.(*http.Transport).HTTP2 != stremio.PingHTTP2 {
+		t.Error("downloads don't notice a dead connection")
+	}
+}

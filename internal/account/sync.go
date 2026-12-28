@@ -174,10 +174,12 @@ type play struct {
 	finished bool
 	final    bool // stopped: push and forget
 	gone     bool // deleted since
+	off      bool // deleted or unticked while open, and not played on since
 	dirty    bool
 	due      bool
 	out      bool // being sent
 	sent     time.Time
+	moved    time.Time // when pos last changed
 	tries    int
 	at       time.Time // not before this, after a failure
 }
@@ -289,13 +291,18 @@ func wake() {
 // Progress records playback at pos of dur seconds. final is a stop or a
 // switch to another file.
 func Progress(t Track, pos, dur float64, final bool) {
+	progress(t, pos, dur, final, false)
+}
+
+// progress is Progress, with ended for a file played to its end.
+func progress(t Track, pos, dur float64, final, ended bool) {
 	// Written so a NaN from the player fails too.
 	if !(dur >= minLen) || math.IsInf(dur, 0) || !(pos > 0) {
 		return
 	}
 	pos = min(pos, dur)
 	if !auto() {
-		if final {
+		if final || ended {
 			tickLater(t, pos, dur)
 		}
 		return
@@ -339,11 +346,21 @@ func Progress(t Track, pos, dur float64, final bool) {
 	}
 	p.lastPos = pos
 	if pos != p.pos || dur != p.dur {
-		p.pos, p.dur, p.dirty = pos, dur, true
+		p.pos, p.dur, p.dirty, p.moved = pos, dur, true, now()
+		p.off = false
 	}
 	p.t.Next = t.Next
-	if final {
-		p.final, p.due = true, true
+	if ended {
+		done = key
+		if !p.off { // deleted at its end otherwise
+			p.finished, p.dirty = true, true
+		}
+	}
+	if final || ended {
+		p.final, p.due, p.gone = true, !p.off, p.off
+		if p.off && !p.out {
+			plays = slices.DeleteFunc(plays, func(q *play) bool { return q == p })
+		}
 	}
 	if p.dirty && now().Sub(p.sent) >= pushEvery {
 		p.due = true
@@ -357,32 +374,7 @@ func Progress(t Track, pos, dur float64, final bool) {
 
 // Finished records that a file was watched to the end.
 func Finished(t Track, dur float64) {
-	if dur < minLen {
-		return
-	}
-	if !auto() {
-		tickLater(t, dur, dur)
-		return
-	}
-	if t = forAccount(t); !canSync(t) {
-		return
-	}
-	Progress(t, dur, dur, false)
-	mu.Lock()
-	done = t.ShowID + "\x00" + t.VideoID
-	found := false
-	for _, p := range plays {
-		if p.t.ShowID == t.ShowID && p.t.VideoID == t.VideoID && !p.final {
-			p.finished, p.final, p.due, p.dirty = true, true, true, true
-			found = true
-		}
-	}
-	mu.Unlock()
-	if !found && !auto() {
-		tickLater(t, dur, dur) // the sign-in ran out just now
-		return
-	}
-	wake()
+	progress(t, dur, dur, false, true)
 }
 
 // tickLater queues the tick of a file watched with Manual on or an expired
@@ -408,7 +400,7 @@ func tickLater(t Track, pos, dur float64) {
 		}
 		break
 	}
-	keepTick(&play{t: t, pos: pos, dur: dur})
+	keepTick(&play{t: t, pos: pos, dur: dur, moved: now()})
 }
 
 // Paused pushes progress now rather than at the next tick, as Stremio does.
@@ -600,7 +592,11 @@ func queue(m mark) {
 	if m.takes() {
 		// A stop still to go up would bring it back.
 		plays = slices.DeleteFunc(plays, func(p *play) bool {
-			p.gone = p.final && p.t.ShowID == m.t.ShowID && (m.isAll || slices.Contains(m.ids, p.t.VideoID))
+			hit := p.t.ShowID == m.t.ShowID && (m.isAll || slices.Contains(m.ids, p.t.VideoID))
+			if hit && !p.final { // paused: closing it wouldn't be playing on
+				p.off, p.dirty, p.due = true, false, false
+			}
+			p.gone = hit && p.final
 			return p.gone
 		})
 	}
@@ -783,8 +779,10 @@ func sendOne() (more bool, failed error) {
 			if todo := undeleted(raw, ms); len(todo) > 0 {
 				out, err = applyMarks(raw, todo, now())
 			}
-		} else {
+		} else if !overtaken(raw, p) {
 			out, err = applyPlay(raw, p, now())
+		} else if (p.dirty || p.tries > 0) && (p.finished || store.IsWatchedAt(p.pos, p.dur)) {
+			out, err = applyMark(raw, tickOf(p), now())
 		}
 	}
 	if err == nil && out != nil {
@@ -861,7 +859,7 @@ func sendOne() (more bool, failed error) {
 		})
 		savePending()
 	}
-	if err != nil && took != nil && !p.final {
+	if err != nil && took != nil && !p.final && !took.off {
 		// Goes again with the next push.
 		took.watched += p.watched
 		took.finished = took.finished || p.finished
@@ -897,12 +895,31 @@ func keepTick(p *play) {
 	if !p.finished && !store.IsWatchedAt(p.pos, p.dur) {
 		return
 	}
-	m := mark{t: p.t, on: true, isAll: p.t.Type == "movie", exact: true}
+	marks = append(marks, tickOf(*p))
+	savePending()
+}
+
+func tickOf(p play) mark {
+	m := mark{t: p.t, on: true, isAll: p.t.Type == "movie", exact: true, made: p.moved}
 	if !m.isAll {
 		m.ids = []string{p.t.VideoID}
 	}
-	marks = append(marks, m)
-	savePending()
+	return m
+}
+
+// overtaken reports a title watched on another device since p last moved, such
+// as while it was left paused here: its place there is the newer one.
+func overtaken(raw []byte, p play) bool {
+	it, err := parseItem(raw, p.t, p.moved)
+	if raw == nil || err != nil {
+		return false
+	}
+	last := deref(it.st.LastWatched)
+	if ours, _ := stamped.Load(it.head.ID); ours == last {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, last)
+	return err == nil && t.After(p.moved) && !t.After(now()) // one to come is a wrong clock
 }
 
 // answered reports a failure the server gave, not the network. Being asked
@@ -1079,6 +1096,14 @@ func (it *item) video() string {
 		return ""
 	}
 	return *it.st.VideoID
+}
+
+// unplayed reports a title only added to the Library. Stremio's lastWatched is
+// then when it was added.
+func (it *item) unplayed() bool {
+	s := it.st
+	return it.video() == "" && s.TimeOffset == 0 && s.Duration == 0 && s.TimeWatched == 0 && s.OverallTimeWatched == 0 &&
+		s.TimesWatched == 0 && noTicks(deref(s.Watched))
 }
 
 // moveTo points the item at another episode, as core's player does.
@@ -1300,6 +1325,22 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 			// the time played left in, core would tick it at the next play.
 			s.TimesWatched, s.FlaggedWatched, s.TimeWatched = 0, 0, 0
 		}
+		return it.encode(at)
+	case m.on && m.t.Type != "movie" && m.t.Type != "series":
+		// A library's file: there are no ticks for those, only the last one played.
+		made := m.made
+		if made.IsZero() || made.After(at) {
+			made = at
+		}
+		if old, err := time.Parse(time.RFC3339, deref(s.LastWatched)); err == nil && old.After(made) || len(m.ids) == 0 {
+			return nil, nil
+		}
+		if id := m.ids[len(m.ids)-1]; it.video() != id {
+			it.moveTo(id)
+		}
+		s.TimeOffset, s.FlaggedWatched = 0, 1
+		s.LastWatched = str(stamp(made))
+		it.head.Temp = it.head.Temp || it.head.Removed
 		return it.encode(at)
 	}
 	it.setBits(m.t, m.ids, m.on)

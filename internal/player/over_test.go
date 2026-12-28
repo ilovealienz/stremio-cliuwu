@@ -24,6 +24,24 @@ func TestRealMpvUntickAfterTheEndThenClose(t *testing.T) {
 	}
 }
 
+// Unticked while paused in the credits: it stays so, until it plays on.
+func TestRealMpvUntickWhilePaused(t *testing.T) {
+	p := realMpv(t)
+	req := episodeReq(vid(59, 1), clip(t, 1000))
+	req.Resume = 950
+	p.play(req)
+	waitFor(t, "the tick", 10*time.Second, func() bool { _, _, w := store.GetPosition(vid(59, 1)); return w })
+	p.command("set_property", "pause", true)
+	time.Sleep(2500 * time.Millisecond) // the last position is in
+	store.SetWatchedByEpisode(req.Entry, false)
+	time.Sleep(2500 * time.Millisecond)
+	if pos, _, w := store.GetPosition(vid(59, 1)); w || pos != 0 {
+		t.Fatalf("ticked again while paused: watched %v at %v", w, pos)
+	}
+	p.command("set_property", "pause", false)
+	waitFor(t, "the tick again", 5*time.Second, func() bool { _, _, w := store.GetPosition(vid(59, 1)); return w })
+}
+
 // Another file opened in the mpv window by hand isn't the episode.
 func TestRealMpvOwnFileIsNotTheEpisode(t *testing.T) {
 	p := realMpv(t)

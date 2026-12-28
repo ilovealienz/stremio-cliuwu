@@ -413,12 +413,14 @@ type Meta struct {
 func (m *Meta) normalize(source, base string) {
 	m.Source = source
 	m.Base = base
-	if m.Type == "" {
-		if source == "movie" {
-			m.Type = "movie"
-		} else {
-			m.Type = "series"
-		}
+	switch {
+	case m.Type == "anime": // Source says that
+		m.Type = "series"
+	case m.Type != "":
+	case source == "movie":
+		m.Type = "movie"
+	default:
+		m.Type = "series"
 	}
 	if m.Year == "" && m.ReleaseInfo != "" {
 		y := m.ReleaseInfo
@@ -629,6 +631,12 @@ func (q *EpQueue) Next(cross bool) (*EpQueue, bool) {
 	if !ok || season == q.Season || !VideoAired(v) {
 		return nil, false
 	}
+	// No date, on a show that has them: a placeholder for a season to come.
+	if _, dated := ParseRelease(v.Released); !dated {
+		if _, was := ParseRelease(q.Episodes[q.Index].Released); was {
+			return nil, false
+		}
+	}
 	byEp := map[int]Video{}
 	for _, e := range q.All {
 		if e.Season == season {
@@ -654,6 +662,9 @@ func (q *EpQueue) Upcoming() (Video, int, bool) {
 	}
 	if q.Index+1 < len(q.Episodes) {
 		return q.Episodes[q.Index+1], q.Season, true
+	}
+	if q.Season == 0 {
+		return Video{}, 0, false // the last special isn't followed by S01E01
 	}
 
 	// Lowest season above this one…

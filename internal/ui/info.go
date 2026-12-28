@@ -219,7 +219,7 @@ func (p *infoPane) ShowEpisode(show string, v stremio.Video) tea.Cmd {
 
 	// The title's image goes whatever happens next: its placeholders left
 	// the screen with the poster.
-	var cmds []tea.Cmd
+	var cmds []tea.Cmd // in order: the next still can be the same image
 	if p.kittyImg != 0 {
 		cmds = append(cmds, poster.KittyDeleteCmd(p.kittyImg))
 	}
@@ -236,7 +236,7 @@ func (p *infoPane) ShowEpisode(show string, v stremio.Video) tea.Cmd {
 	if len(cmds) == 0 {
 		return nil
 	}
-	return tea.Batch(cmds...)
+	return tea.Sequence(cmds...)
 }
 
 func (p *infoPane) Update(msg tea.Msg) tea.Cmd {
@@ -692,6 +692,15 @@ func joinPane(listView string, listW int, p *infoPane) string {
 	return joinSide(listView, listW, p.h, p.View())
 }
 
+func openLink(u, done string) tea.Cmd {
+	return func() tea.Msg {
+		if err := poster.OpenURL(u); err != nil {
+			return toastMsg{text: "couldn't open: " + err.Error(), isErr: true}
+		}
+		return toastMsg{text: done}
+	}
+}
+
 // infoKeys handles panel scrolling for a screen. Reports whether it consumed
 // the key.
 //
@@ -706,10 +715,7 @@ func infoKeys(p *infoPane, w, h int, k tea.KeyMsg) (tea.Cmd, bool) {
 	switch k.String() {
 	case "I":
 		if id := p.imdbID(); id != "" {
-			if err := poster.OpenURL("https://www.imdb.com/title/" + id + "/"); err != nil {
-				return toastErr("couldn't open: " + err.Error()), true
-			}
-			return toast("opened imdb"), true
+			return openLink("https://www.imdb.com/title/"+id+"/", "opened imdb"), true
 		}
 		return toastErr("no imdb id for this one"), true
 
@@ -723,10 +729,7 @@ func infoKeys(p *infoPane, w, h int, k tea.KeyMsg) (tea.Cmd, bool) {
 		if v := poster.Variants(posterURL, true); len(v) > 0 {
 			posterURL = v[0]
 		}
-		if err := poster.OpenURL(posterURL); err != nil {
-			return toastErr("couldn't open: " + err.Error()), true
-		}
-		return toast("opening poster…"), true
+		return openLink(posterURL, "opened the poster"), true
 	case "J":
 		p.Scroll(3)
 		return nil, true

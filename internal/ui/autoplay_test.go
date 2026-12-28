@@ -588,3 +588,96 @@ func TestMultiEpisodeOnlyForFirst(t *testing.T) {
 		}
 	}
 }
+
+// Subtitle flags don't hide the same release in the next season. The texts
+// are AIOStreams' and Torrentio's own.
+func TestPickStreamPastSubtitleFlags(t *testing.T) {
+	cfg := store.Config{Autoplay: true, CachedFirst: true, NextSeason: true}
+	useCtx(t, &appCtx{cfg: &cfg})
+	mk := func(name, title, file string) stremio.Stream {
+		st := stremio.Stream{Addon: "A", Name: name, Title: title, URL: "http://x/" + file}
+		st.BehaviorHints.Filename = file
+		return st
+	}
+	subs := "🇬🇧 / 🇸🇦 / 🇧🇬 / 🇨🇳 / 🇨🇿 / 🇩🇰 / 🇩🇪 / 🇬🇷 / 💃 / 🇪🇸 / 🇪🇪 / 🇫🇮 / 🇫🇷 / 🇮🇱 / 🇮🇳 / 🇭🇺"
+	for _, c := range []struct {
+		show              string
+		prev, want, other stremio.Stream
+	}{
+		{"Silo",
+			mk("[TB+] ComeTorz 1080p \nSilo.S02E10.mkv \n🇬🇧 Subs / "+subs, "", "Silo.S02E10.Into.the.Fire.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb.mkv"),
+			mk("[TB+] ComeTorz 1080p \nSilo.S03E01.mkv \n🇬🇧 Subs / 🇬🇧 / 🇵🇱", "", "Silo.S03E01.PLSUB.1080p.ATVP.WEB-DL.DDPA5.1.H.264-NTb.mkv"),
+			mk("[TB+] ComeTorz 2160p \nSilo.S03E01.mkv \n🇬🇧 Subs / "+subs, "", "Silo.S03E01.Who.Are.You.2160p.ATVP.WEB-DL.DDP5.1.H.265-NTb.mkv")},
+		{"Silo",
+			mk("[TB+] ComeTorz 1080p \nSilo.S02E10.mkv \n🇬🇧 Subs / "+subs, "", "Silo.S02E10.Into.the.Fire.1080p.ATVP.WEB-DL.DDP5.1.H.264-NTb.mkv"),
+			mk("[TB+] Torrentio\n1080p", "Silo S03E01\n"+subs, "Silo S03E01 Who Are You 1080p ATVP WEB-DL DDP5 1 H 264-NTb.mkv"),
+			mk("[TB+] Torrentio\n720p", "Silo S03E01", "Silo.S03E01.720p.WEB.H264-GRP.mkv")},
+		{"Jujutsu Kaisen",
+			mk("[TB+] Torrentio\n1080p", "[Judas] Jujutsu Kaisen (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)\nMulti Subs", "[Judas] Jujutsu Kaisen - S02E10.mkv"),
+			mk("[TB+] Torrentio\n1080p", "[Judas] Jujutsu Kaisen (Season 2) [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)\nDubbed / Multi Subs / Dual Audio / 🇬🇧 / 🇷🇺 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇲🇽 / 🇫🇷 / 🇩🇪 / 🇸🇦", "[Judas] Jujutsu Kaisen - S03E01v2.mkv"),
+			mk("[TB+] Torrentio\n1080p", "[EMBER] Jujutsu Kaisen\nDubbed / Dual Audio", "S03E01-Hidden Inventory [9F191130].mkv")},
+	} {
+		aired := "2020-01-01T00:00:00.000Z"
+		last := stremio.Video{ID: "tt7:2:10", Season: 2, Episode: 10, Released: aired}
+		first := stremio.Video{ID: "tt7:3:1", Season: 3, Episode: 1, Released: aired}
+		q := &stremio.EpQueue{Show: stremio.Meta{ID: "tt7", Name: c.show, Type: "series"}, Season: 2,
+			Episodes: []stremio.Video{last}, All: []stremio.Video{last, first}}
+		target, _ := queueTarget(q, true)
+		st, why := pickWhy([]stremio.Stream{c.other, c.want}, playRequest(target, c.prev, 0), cfg)
+		if st.URL != c.want.URL {
+			t.Errorf("got %q (%s), want %q", st.BehaviorHints.Filename, why, c.want.BehaviorHints.Filename)
+		}
+	}
+}
+
+func TestRunnersUp(t *testing.T) {
+	cfg := store.Config{RetryLoads: true}
+	mk := func(url, file string) stremio.Stream {
+		st := stremio.Stream{Addon: "A", Name: "1080p", URL: "http://x/" + url}
+		st.BehaviorHints.Filename = file
+		return st
+	}
+	streams := []stremio.Stream{
+		mk("1", "Show.S01E02.1080p.WEB.h264-GRP.mkv"),
+		mk("2", "Show.S01E02.1080p.WEB.h264-GRP.mkv"), // the same file elsewhere
+		mk("3", "Show.S01E02.ITA.1080p.WEB.h264-GRP.mkv"),
+		mk("4", "Show.S01E02.720p.WEB.h264-ABC.mkv"),
+		mk("5", "Show.S01E02.1080p.WEB.h264-ABC.mkv"),
+		mk("6", "Show.S01E02.480p.WEB.h264-ABC.mkv"),
+	}
+	prev := player.PlayRequest{Release: "Show.S01E01.1080p.WEB.h264-GRP.mkv"}
+	st, _ := pickWhy(streams, prev, cfg)
+	var got []string
+	for _, o := range append([]stremio.Stream{st}, runnersUp(streams, st, prev, cfg)...) {
+		got = append(got, strings.TrimPrefix(o.URL, "http://x/"))
+	}
+	if strings.Join(got, "") != "154" {
+		t.Errorf("tried in order %v, want 1 5 4", got)
+	}
+	if len(streams) != 6 || streams[1].URL != "http://x/2" {
+		t.Error("the list itself was changed")
+	}
+	if more := runnersUp(streams[:3], st, prev, cfg); len(more) != 0 {
+		t.Errorf("offered another variant: %v", more)
+	}
+}
+
+// One bad link doesn't leave the rest of the season on its stand-in's version.
+func TestNextGoesByThePickNotItsStandIn(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}})
+	mk := func(ep, res string) stremio.Stream {
+		st := stream("A", res, "a|"+res)
+		st.URL = "http://x/" + ep + res
+		st.BehaviorHints.Filename = "Show.S01" + ep + "." + res + ".WEB.h264-GRP.mkv"
+		return st
+	}
+	m := autoPickMsg{pick: mk("E02", "1080p"), others: []stremio.Stream{mk("E02", "720p")}}
+	played := m.request().Others[0]
+	if played.URL != "http://x/E02720p" {
+		t.Fatalf("stand-in is %s", played.URL)
+	}
+	st, why := pickWhy([]stremio.Stream{mk("E03", "720p"), mk("E03", "1080p")}, played, *ctx.cfg)
+	if st.Name != "1080p" {
+		t.Errorf("after a 720p stand-in picked %q %s, want 1080p", st.Name, why)
+	}
+}

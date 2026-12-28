@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -331,10 +332,14 @@ func (s *historyScreen) remove(title, question string, confirm bool, local func(
 		pickOption{label: "on this device and stremio", wait: accountWait, do: both}))
 }
 
-// entryLabel names a history row: a film by its name, an episode with its number.
+// entryLabel names a history row: a film by its name, an episode with its
+// number, a library file by the file's.
 func entryLabel(e store.HistoryEntry) string {
-	if e.Episode > 0 {
-		return e.Name + " " + stremio.FmtEp(e.Season, e.Episode, e.VideoID)
+	if ep := epNumber(e); ep != "" {
+		return e.Name + " " + ep
+	}
+	if e.Type == "other" && e.EpTitle != "" {
+		return e.EpTitle
 	}
 	return e.Name
 }
@@ -342,7 +347,7 @@ func entryLabel(e store.HistoryEntry) string {
 // forgetEpisode sends an episode's history delete. The account's watched list
 // needs the whole episode list, so that is fetched first.
 func forgetEpisode(e store.HistoryEntry, addons []stremio.Addon) {
-	if e.Season <= 0 && e.Episode <= 0 {
+	if e.IsFilm() {
 		account.Forget(account.Track{ShowID: e.ID, VideoID: e.ID, Name: e.Name, Type: e.Type}, nil)
 		return
 	}
@@ -479,6 +484,8 @@ func (s *addonsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					return toastErr(err.Error())
 				}
 				s.loaded = false // resume fetches them
+				s.rebuild()
+				s.list.Focus(len(s.refs) - 1) // the next key is likely about this one
 				return toast("added " + stremio.RedactURL(u))
 			},
 				"paste the same manifest url you'd paste into stremio",
@@ -899,6 +906,9 @@ func (s *settingsScreen) rebuild() {
 		{label: "accent colour", sub: "highlights, rules and the cursor",
 			badge: accentSwatch(c.Accent) + "  " + orDash(c.Accent), act: func() tea.Cmd {
 				return s.prompt("accent colour", "pink", ctx.cfg.Accent, func(v string) tea.Cmd {
+					if _, ok := parseAccent(v); !ok {
+						return toastErr("not a colour: " + v)
+					}
 					ctx.cfg.Accent = v
 					applyAccent(v)
 					return tea.Batch(s.save(), themeChanged())
@@ -949,7 +959,11 @@ func (s *settingsScreen) rebuild() {
 		{head: "downloads"},
 		{label: "download location", sub: "where D on a stream saves to", badge: orDash(c.DownloadDir), act: func() tea.Cmd {
 			return s.prompt("download location", store.DefaultDownloadDir(), ctx.cfg.DownloadDir, func(v string) tea.Cmd {
-				ctx.cfg.DownloadDir = store.ExpandPath(v)
+				v = store.ExpandPath(v)
+				if abs, err := filepath.Abs(v); v != "" && err == nil {
+					v = abs // or it would move with the folder the app is started in
+				}
+				ctx.cfg.DownloadDir = v
 				return s.save()
 			}, "~ and environment variables are expanded", "folders are created as needed")
 		}},

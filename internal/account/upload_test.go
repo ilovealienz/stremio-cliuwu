@@ -3,6 +3,7 @@ package account
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,5 +189,51 @@ func TestUploadTicksOfPulledFavourite(t *testing.T) {
 	json.Unmarshal(f.items[id], &m)
 	if state(m)["timesWatched"] != 1.0 || m["removed"] != false {
 		t.Errorf("film = %v, want it watched and still in the Library", m)
+	}
+}
+
+// Stremio dates a title's lastWatched when it's added to the Library, played
+// or not. One part watched here before that keeps its place, and sends it up.
+func TestAddedToLibraryIsNotWatched(t *testing.T) {
+	f := setup(t)
+	store.ClearAllHistory()
+	t.Cleanup(store.ClearAllHistory)
+	store.AddHistory(store.HistoryEntry{ID: "tt91", Name: "Film", Type: "movie", Source: "movie", VideoID: "tt91"}, 100)
+	store.UpdatePosition("tt91", 900, 6000)
+	added := time.Now().Add(time.Minute).UTC().Format("2006-01-02T15:04:05.000Z")
+	clock.Store(time.Now().Add(time.Hour).UnixNano())
+	b := accItem("tt91", "movie", added, `{"lastWatched":"`+added+`","timeOffset":0,"timesWatched":0,"duration":0,"video_id":null,"watched":null}`)
+	f.items["tt91"] = json.RawMessage(strings.Replace(string(b), `"removed":true`, `"removed":false`, 1))
+	if _, err := PullNow(); err != nil {
+		t.Fatal(err)
+	}
+	if p, _, _ := store.GetPosition("tt91"); p != 900 {
+		t.Errorf("at %v after signing in, want 900", p)
+	}
+	here := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return l.ID != "tt91" })
+	if n, err := Upload(here, nil); n != 1 || err != nil {
+		t.Fatalf("Upload = %d, %v; want 1", n, err)
+	}
+	if st := state(f.puts[len(f.puts)-1]); st["timeOffset"] != 900000.0 || st["duration"] != 6000000.0 || st["video_id"] != "tt91" {
+		t.Errorf("sent %v, want the place here", st)
+	}
+}
+
+// Stremio counts a show as played with each episode, and still says 1 ms for
+// the next one.
+func TestNextUpKeepsPlace(t *testing.T) {
+	setup(t)
+	store.ClearAllHistory()
+	t.Cleanup(store.ClearAllHistory)
+	store.AddHistory(store.HistoryEntry{ID: "tt92", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 3, VideoID: "tt92:1:3"}, 100)
+	store.UpdatePosition("tt92:1:3", 600, 2400)
+	at := time.Now().Add(time.Minute).UTC().Format("2006-01-02T15:04:05.000Z")
+	r, ok := toRemote(accItem("tt92", "series", at, `{"lastWatched":"`+at+`","timeOffset":1,"timesWatched":3,"duration":2400000,"video_id":"tt92:1:3"}`))
+	if !ok {
+		t.Fatal("not read")
+	}
+	store.ApplyRemote([]store.Remote{r})
+	if p, _, _ := store.GetPosition("tt92:1:3"); p != 600 {
+		t.Errorf("at %v, want 600", p)
 	}
 }

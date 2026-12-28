@@ -119,22 +119,140 @@ func TestRetryKeepsTheRequest(t *testing.T) {
 	ep := episode("show9", "show9:1:1")
 	ep.Resume, ep.Retry, ep.URL = 300, true, "u"
 	p := New(store.Config{Autoplay: true, RetryLoads: true})
-	var started []PlayRequest
-	p.start = func(req PlayRequest) { started = append(started, req) }
+	started := starts(t, p)
 
 	playing(p, ep)
 	p.onProperty("duration", 30.0)
-	p.onProperty("duration", 30.0) // more of the clip's events before the reload
+	p.onFileLoaded() // more of the clip's events before the reload
+	p.onProperty("duration", 30.0)
 	p.onEndFile("eof")
-	if len(started) != 1 || started[0].Resume != 300 || started[0].URL != "u" || started[0].Retry || p.clip {
-		t.Fatalf("started %+v, clip %v", started, p.clip)
+	time.Sleep(50 * time.Millisecond)
+	if len(started()) != 1 || started()[0].Resume != 300 || started()[0].URL != "u" || started()[0].Retry || p.clip {
+		t.Fatalf("started %+v, clip %v", started(), p.clip)
 	}
 
-	playing(p, started[0])
+	playing(p, started()[0])
 	p.replacing = false // the reload has loaded
 	p.onProperty("duration", 30.0)
-	if len(started) != 1 || !p.clip {
-		t.Fatalf("retried twice: %d", len(started))
+	if len(started()) != 1 || !p.clip {
+		t.Fatalf("retried twice: %d", len(started()))
+	}
+}
+
+// starts catches what p loads, with no wait to speak of before a retry.
+func starts(t *testing.T, p *Player) func() []PlayRequest {
+	saved := retryWait
+	retryWait = time.Millisecond
+	t.Cleanup(func() { retryWait = saved })
+	var mu sync.Mutex
+	var got []PlayRequest
+	p.start = func(req PlayRequest) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, req)
+	}
+	return func() []PlayRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]PlayRequest(nil), got...)
+	}
+}
+
+// An autoplay pick that fails twice gives way to the next best streams, one
+// after the other, and then to the error.
+func TestAutoplayTriesTheNextBest(t *testing.T) {
+	ep := episode("show11", "show11:1:1")
+	ep.URL = "a"
+	b, c := ep, ep
+	b.URL, c.URL = "b", "c"
+	ep.Others = []PlayRequest{b, c}
+	p := New(store.Config{Autoplay: true, RetryLoads: true})
+	started := starts(t, p)
+	fails := []func(){func() { p.onEndFile("error") }, func() { p.onProperty("duration", 30.0) }}
+	cur := ep
+	for i, fail := range fails {
+		playing(p, cur)
+		p.replacing = false
+		fail()
+		p.onFileLoaded() // the clip's own events
+		p.onProperty("duration", 30.0)
+		if got := started(); len(got) != i+1 || got[i].URL != ep.Others[i].URL || len(got[i].Others) != 1-i || !got[i].Auto || p.clip {
+			t.Fatalf("after %d failures started %+v, clip %v", i+1, got, p.clip)
+		}
+		cur = started()[i]
+	}
+	playing(p, cur)
+	p.replacing = false
+	p.onProperty("duration", 30.0)
+	if len(started()) != 2 || !p.clip {
+		t.Fatalf("carried on past the last: %d, clip %v", len(started()), p.clip)
+	}
+}
+
+// Autoplay turned off since: the pick that failed isn't replaced.
+func TestNoNextBestWithAutoplayOff(t *testing.T) {
+	ep := episode("show12", "show12:1:1")
+	ep.Others = []PlayRequest{ep}
+	p := New(store.Config{RetryLoads: true})
+	started := starts(t, p)
+	playing(p, ep)
+	p.onProperty("duration", 30.0)
+	if len(started()) != 0 || !p.clip {
+		t.Fatalf("started %d, clip %v", len(started()), p.clip)
+	}
+}
+
+// Another stream picked while a retry waits is left alone.
+func TestRetryDroppedForAnotherPick(t *testing.T) {
+	ep := episode("show13", "show13:1:1")
+	ep.Retry = true
+	p := New(store.Config{RetryLoads: true})
+	started := starts(t, p)
+	retryWait = 30 * time.Millisecond
+	playing(p, ep)
+	p.onProperty("duration", 30.0)
+	p.mu.Lock()
+	playing(p, episode("show13", "show13:1:2"))
+	p.mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	if n := len(started()); n != 0 {
+		t.Fatalf("the old retry started anyway")
+	}
+}
+
+// The real thing: the pick keeps failing, the next best plays.
+func TestRealMpvAutoplayTriesTheNextBest(t *testing.T) {
+	p := realMpv(t)
+	got, _ := watch(p)
+	p.cfg.Autoplay = true
+	status, file := clip(t, 30), clip(t, 200)
+	req, good := episodeReq(vid(33, 1), status), episodeReq(vid(33, 1), file)
+	req.Retry, req.Others = true, []PlayRequest{good}
+	p.play(req)
+	waitFor(t, "the episode", 15*time.Second, func() bool { return p.State().Duration > 180 })
+	if e, notes := got(); len(e) > 0 || len(notes) != 2 {
+		t.Fatalf("errors %v, notices %v", e, notes)
+	}
+}
+
+// What was lined up, or cleared, while a failed stream is replaced stays so.
+func TestRetryKeepsUpNext(t *testing.T) {
+	p := realMpv(t)
+	_, retried := watch(p)
+	url := flaky(t, retried, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }, clip(t, 200))
+	req, next := episodeReq(vid(34, 1), url), episodeReq(vid(34, 2), "next")
+	req.Retry = true
+	p.play(req)
+	waitFor(t, "the retry", 10*time.Second, retried.Load)
+	p.Queue(next)
+	waitFor(t, "the episode", 15*time.Second, func() bool { return p.State().Duration > 180 })
+	if q := p.Queued(); q == nil || q.URL != "next" || p.State().NextLabel != next.Label {
+		t.Fatalf("up next is %+v, shown as %q", q, p.State().NextLabel)
+	}
+
+	p.play(req)
+	if q := p.Queued(); q != nil {
+		t.Fatalf("a new pick kept up next: %+v", q)
 	}
 }
 

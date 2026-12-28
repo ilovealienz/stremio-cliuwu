@@ -80,3 +80,32 @@ func TestLaunchAddonsDontOverwriteReload(t *testing.T) {
 		t.Fatal("still marked loading")
 	}
 }
+
+// A reload begun while the launch load runs: until it is done the launch's
+// addons are used, or what waited for them finds nothing.
+func TestLaunchAddonsUsedDuringReload(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}, loading: true})
+	a := newApp(&catalogScreen{})
+	a.Update(reloadAddonsMsg{})
+	a.Update(addonsReadyMsg{Addons: []stremio.Addon{{TransportURL: "https://old.example/manifest.json"}}})
+	if len(ctx.addons) != 1 {
+		t.Fatal("no addons until the reload is done")
+	}
+	newer := []stremio.Addon{{TransportURL: "https://new.example/manifest.json"}}
+	a.Update(addonsReloadedMsg{gen: a.reloadGen, addons: newer})
+	if ctx.addons[0].TransportURL != newer[0].TransportURL {
+		t.Error("the reload didn't replace them")
+	}
+}
+
+// A genre that loads with nothing in it is empty, whatever the last one said.
+func TestEmptyGenreAfterAFailedOne(t *testing.T) {
+	useCtx(t, &appCtx{cfg: &store.Config{}})
+	s := newCatalogScreen(stremio.CatalogRef{Name: "Top", Genres: []string{"Drama"}})
+	s.Update(catalogPageMsg{id: s.id, err: errors.New("timeout")})
+	s.setGenre("Drama")
+	s.Update(catalogPageMsg{id: s.id})
+	if s.list.Empty != "empty catalog" {
+		t.Errorf("says %q", s.list.Empty)
+	}
+}

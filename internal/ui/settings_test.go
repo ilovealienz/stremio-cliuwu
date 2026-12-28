@@ -2,11 +2,15 @@ package ui
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/player"
 	"stremio-cliuwu/internal/store"
 	"stremio-cliuwu/internal/update"
 )
@@ -87,5 +91,76 @@ func TestSettingsUpdateKey(t *testing.T) {
 	again.Update(failed)
 	if _, cmd := again.Update(u); cmd == nil {
 		t.Fatal("can't retry after a failure")
+	}
+}
+
+// A download location typed without a leading / is one folder, wherever the
+// app is started next.
+func TestDownloadLocationIsAbsolute(t *testing.T) {
+	saved, was := *store.Cfg, store.CfgNow()
+	t.Cleanup(func() { *store.Cfg = saved; store.UseConfig(was) })
+	cfg := store.Config{}
+	cfg.SetDefaults()
+	useCtx(t, &appCtx{cfg: &cfg, player: player.New(cfg)})
+	s := newSettingsScreen()
+	i := slices.IndexFunc(s.rows, func(r settingRow) bool { return r.label == "download location" })
+	set := func(v string) string {
+		p := s.rows[i].act()().(pushMsg).s.(*promptScreen)
+		p.onDone(v)
+		return cfg.DownloadDir
+	}
+	wd, _ := os.Getwd()
+	if got := set("vids/x"); got != filepath.Join(wd, "vids", "x") {
+		t.Errorf("saved %q", got)
+	}
+	if got := set(""); got != "" {
+		t.Errorf("cleared to %q", got)
+	}
+}
+
+// submit types v into the prompt that the setting called label opens.
+func submit(t *testing.T, s *settingsScreen, label, v string) toastMsg {
+	t.Helper()
+	i := slices.IndexFunc(s.rows, func(r settingRow) bool { return r.label == label })
+	if i < 0 {
+		t.Fatalf("no setting %q", label)
+	}
+	p := s.rows[i].act()().(pushMsg).s.(*promptScreen)
+	var out toastMsg
+	var run func(tea.Cmd)
+	run = func(cmd tea.Cmd) {
+		if cmd == nil {
+			return
+		}
+		switch m := cmd().(type) {
+		case tea.BatchMsg:
+			for _, c := range m {
+				run(c)
+			}
+		case toastMsg:
+			out = m
+		}
+	}
+	run(p.onDone(v))
+	return out
+}
+
+func TestUnknownAccentRefused(t *testing.T) {
+	cfg := store.Config{}
+	cfg.SetDefaults()
+	cfg.Accent = "teal"
+	useCtx(t, &appCtx{cfg: &cfg, player: player.New(cfg)})
+	t.Cleanup(func() { applyAccent("") })
+	s := newSettingsScreen()
+
+	for _, v := range []string{"zzz", "#ff88", "#gggggg", "999", "-1"} {
+		if m := submit(t, s, "accent colour", v); !m.isErr || cfg.Accent != "teal" {
+			t.Errorf("%q: %+v, accent %q", v, m, cfg.Accent)
+		}
+	}
+	for _, v := range []string{"Orange", "#F80", "#ff8800", "208", ""} {
+		if m := submit(t, s, "accent colour", v); m.isErr || cfg.Accent != v {
+			t.Errorf("%q: %+v, accent %q", v, m, cfg.Accent)
+		}
 	}
 }

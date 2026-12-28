@@ -65,6 +65,19 @@ func returnMemoryWhenIdle() {
 	}
 }
 
+// greeting is the message to start with. One, as a second would replace it.
+func greeting(first, mpv bool) toastMsg {
+	switch {
+	case first && !mpv:
+		return toastMsg{text: "welcome — install mpv to play things, and add stream addons under 'addons'", isErr: true}
+	case first:
+		return toastMsg{text: "welcome — add your stream addons under 'addons'"}
+	case !mpv:
+		return toastMsg{text: "mpv not found — install it, or set its path under 'settings'", isErr: true}
+	}
+	return toastMsg{}
+}
+
 // Run starts the UI and blocks until it exits.
 func Run(opts Options) {
 	// other errors don't stop it starting
@@ -112,7 +125,7 @@ func Run(opts Options) {
 	model.setStartup(func() tea.Cmd { return startupCmd(opts) })
 
 	// 30fps keeps up with key repeat and halves idle wake-ups.
-	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithFPS(30))
+	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithReportFocus(), tea.WithFPS(30))
 	ctx.prog = prog
 	pl.Attach(prog)
 	downloader.Attach(prog)
@@ -125,7 +138,7 @@ func Run(opts Options) {
 	loaded := make(chan struct{})
 	go func() {
 		a := store.LoadAddons(refs)
-		metaAddons.Store(&a)
+		metaAddons.CompareAndSwap(nil, &a) // a reload may have been quicker
 		close(loaded)
 		prog.Send(addonsReadyMsg{Addons: a})
 	}()
@@ -182,11 +195,8 @@ func Run(opts Options) {
 		time.AfterFunc(200*time.Millisecond, func() { prog.Send(toastMsg{text: text, isErr: true}) })
 	})
 	// A corrupt addons.json also looks like a first run; that toast wins.
-	if firstRun && len(moved) == 0 {
-		go prog.Send(toastMsg{text: "welcome — add your stream addons under 'addons'"})
-	}
-	if cfg.MpvPath == "" {
-		go prog.Send(toastMsg{text: "mpv not found — set its path under 'settings'", isErr: true})
+	if m := greeting(firstRun && len(moved) == 0, cfg.MpvPath != ""); m.text != "" {
+		go prog.Send(m)
 	}
 
 	// cleanup must be idempotent: it runs on the normal exit path, and again

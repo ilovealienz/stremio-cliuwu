@@ -136,8 +136,8 @@ func TestToRemote(t *testing.T) {
 		}
 	}
 	gone := json.RawMessage(`{"_id":"tt1","type":"movie","removed":true,"temp":false,"_mtime":"` + mt + `","state":{"timeOffset":600000,"duration":5400000}}`)
-	if r, _ := toRemote(gone); r.Pos != 0 {
-		t.Error("removed title kept its resume point")
+	if r, _ := toRemote(gone); r.Pos != 0 || r.Played || r.OldPos != 600 || r.OldDur != 5400 {
+		t.Errorf("removed title = %+v", r)
 	}
 	if r, _ := toRemote(accItem("tt1", "series", mt, `{"video_id":"tt1:0:4"}`)); !r.Known || r.Season != 0 || r.Episode != 4 {
 		t.Errorf("special = %+v", r)
@@ -949,5 +949,43 @@ func TestPullShowWithNothingTicked(t *testing.T) {
 	pull(false)
 	if listed() || store.RemoteBits(id) != nil {
 		t.Error("old ticks kept after they were taken off")
+	}
+}
+
+// Taking a title out of the Library there leaves the place in it here, or the
+// one another device got to. A device without the title doesn't get it.
+func TestLibraryRemovalKeepsThePlace(t *testing.T) {
+	f := alone(t)
+	item := func(mt string, ms int, removed bool) {
+		f.set(func() {
+			f.items["tt9"] = json.RawMessage(fmt.Sprintf(`{"_id":"tt9","name":"F","type":"movie","removed":%v,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"%s","state":{"lastWatched":"%s","timeOffset":%d,"duration":5400000,"timesWatched":0,"flaggedWatched":0,"video_id":"tt9"}}`, removed, mt, mt, ms))
+		})
+		if _, err := Pull(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(want float64, rows int) {
+		t.Helper()
+		if p, _, _ := store.GetPositionByEpisode("tt9", 0, 0); p != want || len(store.ContinueList(5)) != rows {
+			t.Errorf("at %v with %d rows, want %v with %d", p, len(store.ContinueList(5)), want, rows)
+		}
+	}
+	item("2026-12-01T10:00:00.000Z", 1800000, true)
+	at(0, 0)
+	item("2026-12-02T10:00:00.000Z", 1800000, false)
+	at(1800, 1)
+	item("2026-12-03T10:00:00.000Z", 1800000, true)
+	at(1800, 1)
+	item("2026-12-04T10:00:00.000Z", 2400000, true)
+	at(2400, 1)
+	item("2026-12-05T10:00:00.000Z", 0, true) // cleared there
+	at(0, 1)
+
+	f.set(func() { // seen once and started again, before this device knew it
+		f.items["tt8"] = json.RawMessage(`{"_id":"tt8","name":"G","type":"movie","removed":true,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-12-05T10:00:00.000Z","state":{"lastWatched":"2026-12-05T10:00:00.000Z","timeOffset":1800000,"duration":5400000,"timesWatched":1,"flaggedWatched":1,"video_id":"tt8"}}`)
+	})
+	Pull(true)
+	if p, _, seen := store.GetPositionByEpisode("tt8", 0, 0); p != 0 || !seen {
+		t.Errorf("new here: at %v, watched %v", p, seen)
 	}
 }

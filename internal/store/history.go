@@ -52,6 +52,7 @@ type epState struct {
 	D float64 `json:"d,omitempty"` // duration, seconds
 	T int64   `json:"t,omitempty"` // last touched, unix seconds
 	K int64   `json:"k,omitempty"` // when it was watched, if touched since
+	O bool    `json:"o,omitempty"` // ticked, or played if not watched, signed out of its title's account, and not sent since
 }
 
 // tickedAt is when it was watched.
@@ -93,6 +94,9 @@ type showState struct {
 	// The account it was synced with, for keeping accounts apart on a
 	// shared device. "" for one watched while signed out.
 	Acc string `json:"acc,omitempty"`
+
+	// When it was first changed here signed out of Acc, 0 if it wasn't.
+	Out int64 `json:"out,omitempty"`
 
 	// Other account items taken into this title, such as an anime's imdb
 	// twin, for deleting it everywhere.
@@ -228,6 +232,9 @@ func (h *historyStore) reindex() {
 		if sh.Eps == nil {
 			sh.Eps = map[string]*epState{}
 		}
+		if sh.Type == "anime" { // from an older version; it's a series
+			sh.Type = "series"
+		}
 		for k, st := range sh.Eps {
 			if st == nil {
 				delete(sh.Eps, k)
@@ -249,9 +256,8 @@ func (h *historyStore) show(id string, m stremio.Meta) *showState {
 		if h.orders[id] {
 			sh.Also = []string{id}
 		}
-	} else if sh.Acc != "" && sh.Acc != curOwner() {
-		sh.Acc = mixed
 	}
+	sh.changed()
 	if sh.Eps == nil {
 		sh.Eps = map[string]*epState{}
 	}
@@ -271,6 +277,22 @@ func (h *historyStore) show(id string, m stremio.Meta) *showState {
 		sh.Base = m.Base
 	}
 	return sh
+}
+
+// changed notes who a title is changed by. It reports a change made signed
+// out of the account the title is from.
+func (sh *showState) changed() (out bool) {
+	switch o := curOwner(); {
+	case sh.Acc == "" || sh.Acc == mixed || sh.Acc == o:
+		return false
+	case o != "":
+		sh.Acc, sh.Out = mixed, 0
+		return false
+	}
+	if sh.Out == 0 {
+		sh.Out = time.Now().Unix()
+	}
+	return true
 }
 
 func (h *historyStore) ep(showID, key string) *epState {
@@ -431,6 +453,9 @@ func AddHistory(e HistoryEntry, maxEntries int) {
 		sh.Eps[key] = &epState{}
 	}
 	sh.Eps[key].touch(now)
+	if e := sh.Eps[key]; sh.changed() && !e.W {
+		e.O = true
+	}
 
 	if e.VideoID != "" {
 		hist.byVideo[e.VideoID] = epRef{showID: e.ID, key: key}
@@ -504,11 +529,18 @@ func UpdatePosition(videoID string, pos, duration float64) {
 	if e == nil {
 		return
 	}
+	if e.P == pos && e.D == duration && (e.W || !IsWatchedAt(pos, duration)) {
+		return // paused: not newer than what another device did meanwhile
+	}
 
 	e.touch(time.Now().Unix())
 	e.P, e.D = pos, duration
-	if IsWatchedAt(pos, duration) {
+	done := IsWatchedAt(pos, duration)
+	if done {
 		e.W, e.K = true, 0
+	}
+	if out := hist.data.Shows[ref.showID].changed(); done || !e.W { // else its tick is as it was
+		e.O = out
 	}
 	hist.touch()
 }
@@ -536,7 +568,7 @@ func SetWatchedByEpisode(e HistoryEntry, watched bool) {
 	}
 
 	now := time.Now().Unix()
-	st.W, st.K = watched, 0
+	st.W, st.K, st.O = watched, 0, watched && sh.changed()
 	st.T = now
 	if watched {
 		st.P = st.D
@@ -571,7 +603,9 @@ func ToggleWatchedByEpisode(e HistoryEntry) bool {
 // This is what the old format handled worst: 300 episodes meant 300 full
 // records and 300 lines of history. Now it's 300 × 19 bytes of state and no
 // recent entries at all.
-func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watched bool) {
+//
+// all is every episode of the show, to record what follows the season.
+func SetSeasonWatched(show stremio.Meta, season int, eps, all []stremio.Video, watched bool) {
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
 	hist.load()
@@ -597,7 +631,7 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 			sh.Eps[key] = st
 		}
 
-		st.W, st.K = watched, 0
+		st.W, st.K, st.O = watched, 0, watched && sh.changed()
 		st.T = now
 		if watched {
 			st.P = st.D
@@ -611,8 +645,7 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 
 	// One row for the season, not one per episode: marking twelve episodes
 	// shouldn't push eleven other shows off the history screen. The last
-	// episode stands for the lot, and carries no next-episode pointer —
-	// nothing here knows what follows the season.
+	// episode stands for the lot.
 	if watched && len(eps) > 0 {
 		last := eps[len(eps)-1]
 		for _, v := range eps {
@@ -620,18 +653,42 @@ func SetSeasonWatched(show stremio.Meta, season int, eps []stremio.Video, watche
 				last = v
 			}
 		}
-		sh.SeenAt = now
-		hist.pushTicked(HistoryEntry{
+		e := HistoryEntry{
 			Name: show.Name, ID: show.ID, Type: show.Type,
 			Source: show.Source, Year: show.Year,
 			Season: season, Episode: last.Episode, VideoID: last.ID,
 			EpTitle: last.Title, EpisodeTotal: total,
-		}, now)
+		}
+		if n, ok := sh.unwatchedAfter(season, last.Episode, all); ok {
+			e.NextVideoID, e.NextSeason, e.NextEpisode = n.ID, n.Season, n.Episode
+			e.NextTitle, e.NextReleased = n.Title, n.Released
+		}
+		sh.SeenAt = now
+		hist.pushTicked(e, now)
 	}
 	if !watched {
 		hist.dropUnticked(sh, show.ID)
 	}
 	hist.touch()
+}
+
+// unwatchedAfter is the first episode in all after the given one that isn't
+// watched. The last special isn't followed by season 1.
+func (sh *showState) unwatchedAfter(season, episode int, all []stremio.Video) (stremio.Video, bool) {
+	var first stremio.Video
+	found := false
+	for _, v := range all {
+		if v.Season < season || v.Season == season && v.Episode <= episode || season == 0 && v.Season > 0 {
+			continue
+		}
+		if st := sh.Eps[epKey(v.Season, v.Episode)]; st != nil && st.W {
+			continue
+		}
+		if !found || v.Season < first.Season || v.Season == first.Season && v.Episode < first.Episode {
+			first, found = v, true
+		}
+	}
+	return first, found
 }
 
 // ── History screen ────────────────────────────────────────────────────────────
@@ -856,7 +913,7 @@ func inProgress(e HistoryEntry) bool {
 
 // ContinueTarget decides what "continue watching" should offer: resume the
 // most recent thing if it isn't finished, otherwise the episode after it,
-// otherwise anything else left part-watched.
+// otherwise the same for the titles before it.
 func ContinueTarget() *ContinueItem {
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
@@ -893,10 +950,37 @@ func ContinueTarget() *ContinueItem {
 	// offer rather than an episode that doesn't exist.
 	if top.Type == "series" && top.NextVideoID != "" {
 		if sh := hist.data.Shows[top.ID]; sh != nil {
-			if item, ok := nextUpItem(top, sh); ok {
+			if item, ok := nextUpItem(top, sh, items); ok {
 				inProgressCache = &item
 				return inProgressCache
 			}
+		}
+	}
+
+	// Then the latest other title there's something left of, by its last row.
+	// An episode that isn't out yet waits for the rest.
+	var waiting *ContinueItem
+	seen := map[string]bool{top.ID: !lastSpecial(top)}
+	for _, e := range items {
+		sh := hist.data.Shows[e.ID]
+		if seen[e.ID] || sh == nil || lastSpecial(e) {
+			continue
+		}
+		seen[e.ID] = true
+		if inProgress(e) {
+			inProgressCache = resume(e)
+			return inProgressCache
+		}
+		if !e.Watched || e.Type != "series" || e.NextVideoID == "" {
+			continue
+		}
+		item, ok := nextUpItem(e, sh, items)
+		if ok && item.Airing == "" {
+			inProgressCache = &item
+			return inProgressCache
+		}
+		if ok && waiting == nil {
+			waiting = &item
 		}
 	}
 
@@ -906,15 +990,61 @@ func ContinueTarget() *ContinueItem {
 			return inProgressCache
 		}
 	}
-	return nil
+	inProgressCache = waiting
+	return waiting
 }
 
-// nextUpItem is the episode recorded as following e, unless it's watched
-// too. One you've started is offered as a resume.
-func nextUpItem(e HistoryEntry, sh *showState) (ContinueItem, bool) {
+// lastSpecial reports a finished special with none after it. The show goes on
+// from the row before it.
+func lastSpecial(e HistoryEntry) bool {
+	return e.Type == "series" && e.Season == 0 && e.Episode > 0 && e.Watched && e.NextVideoID == ""
+}
+
+// unticked has e lead to the first episode it passed over as watched that
+// isn't any more.
+func (sh *showState) unticked(e *HistoryEntry) {
+	for k, st := range sh.Eps {
+		s, ep := parseEpKey(k)
+		if st.W || s < e.Season || s == e.Season && ep <= e.Episode || s > e.NextSeason || s == e.NextSeason && ep >= e.NextEpisode {
+			continue
+		}
+		e.NextSeason, e.NextEpisode = s, ep
+		e.NextVideoID, e.NextTitle, e.NextReleased = "", "", ""
+	}
+}
+
+// nextUpItem is the episode recorded as following e. One watched already is
+// passed over for what follows it, as its own row in items says, or the
+// episodes after it. One you've started is offered as a resume.
+func nextUpItem(e HistoryEntry, sh *showState, items []HistoryEntry) (ContinueItem, bool) {
+	last := stremio.FmtEp(e.Season, e.Episode, e.VideoID)
+	sh.unticked(&e)
 	next := sh.Eps[epKey(e.NextSeason, e.NextEpisode)]
 	if next != nil && next.W {
-		return ContinueItem{}, false
+		rows := map[string]HistoryEntry{}
+		for _, r := range items {
+			if r.ID == e.ID && r.NextVideoID != "" {
+				rows[epKey(r.Season, r.Episode)] = r
+			}
+		}
+		for next != nil && next.W {
+			key := epKey(e.NextSeason, e.NextEpisode)
+			row, ok := rows[key]
+			if !ok {
+				// A season ticked whole only has a row for its last episode.
+				after := sh.Eps[epKey(e.NextSeason, e.NextEpisode+1)]
+				if after == nil {
+					return ContinueItem{}, false
+				}
+				e.NextEpisode++
+				e.NextVideoID, e.NextTitle, e.NextReleased = "", "", ""
+				next = after
+				continue
+			}
+			delete(rows, key) // once each, whatever the rows say
+			sh.unticked(&row)
+			e, next = row, sh.Eps[epKey(row.NextSeason, row.NextEpisode)]
+		}
 	}
 	total := e.EpisodeTotal
 	if e.NextSeason != e.Season {
@@ -929,7 +1059,7 @@ func nextUpItem(e HistoryEntry, sh *showState) (ContinueItem, bool) {
 			EpisodeTotal: total,
 		},
 		NextUp:    true,
-		LastLabel: stremio.FmtEp(e.Season, e.Episode, e.VideoID),
+		LastLabel: last,
 		Index:     e.NextEpisode,
 		Total:     total,
 	}
@@ -966,6 +1096,9 @@ func ContinueList(n int) []ContinueItem {
 		if e.ID == "" || seen[e.ID] {
 			continue // one row per show, at whatever the latest point is
 		}
+		if lastSpecial(e) {
+			continue
+		}
 
 		sh := hist.data.Shows[e.ID]
 		if sh == nil {
@@ -984,7 +1117,7 @@ func ContinueList(n int) []ContinueItem {
 			// Same stored pointer the menu uses. A finished series records no
 			// next episode, so it simply drops out of the list.
 			seen[e.ID] = true
-			if item, ok := nextUpItem(e, sh); ok {
+			if item, ok := nextUpItem(e, sh, items); ok {
 				out = append(out, item)
 			}
 
@@ -1035,8 +1168,7 @@ func HistoryStats() Stats {
 			if !e.W {
 				continue
 			}
-			_, episode := parseEpKey(k)
-			if episode > 0 {
+			if season, episode := parseEpKey(k); season > 0 || episode > 0 {
 				st.Episodes++
 				counted = true
 			} else {

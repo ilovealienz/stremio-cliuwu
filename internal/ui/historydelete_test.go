@@ -182,12 +182,12 @@ func TestFavouriteRemovalAsks(t *testing.T) {
 			store.RemoveFav(f)
 		}
 	})
+	account.SetManual(true) // nothing to send it to, signing out included
+	t.Cleanup(func() { account.SetManual(false) })
 	if err := account.SignIn(account.Session{Key: "k", Email: "a@b.c", Linked: true}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { account.SignOut(false) })
-	account.SetManual(true) // nothing to send it to
-	t.Cleanup(func() { account.SetManual(false) })
 
 	s := newFavsScreen()
 	_, cmd := s.Update(key("d"))

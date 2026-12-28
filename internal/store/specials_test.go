@@ -19,7 +19,7 @@ func TestSpecialsHaveWatchedState(t *testing.T) {
 
 	show := stremio.Meta{ID: "tt9", Type: "series", Name: "Show"}
 	eps := []stremio.Video{{ID: "tt9:0:1", Season: 0, Episode: 1}, {ID: "tt9:0:2", Season: 0, Episode: 2}}
-	SetSeasonWatched(show, 0, eps, true)
+	SetSeasonWatched(show, 0, eps, nil, true)
 
 	got := EpisodeStates("tt9")
 	if !got[[2]int{0, 1}].Watched || !got[[2]int{0, 2}].Watched {
@@ -43,7 +43,7 @@ func TestFailedFlushIsRetried(t *testing.T) {
 	// read, which would move it aside.
 	LoadHistory()
 	os.MkdirAll(filepath.Join(histFile(), "x"), 0755)
-	SetSeasonWatched(stremio.Meta{ID: "tt8", Type: "series"}, 1, []stremio.Video{{ID: "tt8:1:1", Season: 1, Episode: 1}}, true)
+	SetSeasonWatched(stremio.Meta{ID: "tt8", Type: "series"}, 1, []stremio.Video{{ID: "tt8:1:1", Season: 1, Episode: 1}}, nil, true)
 	hist.Flush()
 	if !hist.dirty {
 		t.Fatal("failed write marked as saved")

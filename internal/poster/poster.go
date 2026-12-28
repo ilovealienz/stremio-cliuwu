@@ -162,10 +162,28 @@ func OpenURL(u string) error {
 	case "windows":
 		return exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 	case "darwin":
-		return exec.Command("open", u).Start()
+		return opened(exec.Command("open", u))
 	default:
-		return exec.Command("xdg-open", u).Start()
+		return opened(exec.Command("xdg-open", u))
 	}
+}
+
+// opened runs cmd and waits a moment for it to fail, as it does without a
+// browser. Some keep running until the browser closes.
+func opened(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return errors.New("no browser took it")
+		}
+	case <-time.After(time.Second):
+	}
+	return nil
 }
 
 // ── Colour ────────────────────────────────────────────────────────────────────

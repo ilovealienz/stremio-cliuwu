@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -37,6 +38,7 @@ type seasonScreen struct {
 	jumped bool
 
 	// Set when resuming from history: the episode to open, and where in it.
+	autoOpen    bool // go on to autoEpisode's streams
 	autoEpisode int
 	autoResume  float64
 	sm          stremio.SeriesMeta
@@ -75,6 +77,9 @@ func (s *seasonScreen) Init() tea.Cmd {
 		s.busy.start("fetching episode list…"),
 		func() tea.Msg {
 			sm := stremio.GetSeriesMeta(addons, m)
+			if sm.ID != m.ID && strings.HasPrefix(sm.ID, "kitsu:") {
+				account.ApplyBits(sm.ID, sm.Videos) // the whole show's, which the screen takes on
+			}
 			account.ApplyBits(cmp.Or(m.ID, sm.ID), sm.Videos) // history keeps the id it was opened by
 
 			// Season 0 is a real season — it's where specials, OVAs and
@@ -177,6 +182,32 @@ func (s *seasonScreen) rebuild() {
 	s.list.SetItems(items)
 }
 
+// startSeason is the season to open on: the one you're in, or the first that
+// isn't all watched. Specials only when that's all there is.
+func (s *seasonScreen) startSeason() int {
+	for _, c := range store.ContinueList(store.CfgNow().HistoryMax) {
+		if c.Entry.ID == s.show.ID {
+			return c.Entry.Season
+		}
+	}
+	states := store.EpisodeStates(s.show.ID)
+	first := 0
+	for _, season := range s.seasons {
+		if season == 0 {
+			continue
+		}
+		if first == 0 {
+			first = season
+		}
+		for _, v := range s.sm.Videos {
+			if v.Season == season && stremio.VideoAired(v) && !states[[2]int{season, v.Episode}].Watched {
+				return season
+			}
+		}
+	}
+	return first
+}
+
 func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	switch m := msg.(type) {
 	case seriesMetaMsg:
@@ -205,8 +236,12 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 
 		s.rebuild()
-		if regrouped && s.jumpTo < 0 {
+		switch {
+		case s.jumpTo >= 0:
+		case regrouped:
 			s.list.Focus(indexOfSeason(s.seasons, landOn))
+		default:
+			s.list.Focus(indexOfSeason(s.seasons, s.startSeason()))
 		}
 
 		// When we're jumping straight past this screen, don't start the info
@@ -220,7 +255,7 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				if season == s.jumpTo {
 					s.list.Focus(i)
 					es := newEpisodeScreen(s.show, s.sm, s.jumpTo)
-					es.autoEpisode = s.autoEpisode
+					es.autoOpen, es.autoEpisode = s.autoOpen, s.autoEpisode
 					es.autoResume = s.autoResume
 					return s, push(es)
 				}
@@ -329,9 +364,11 @@ type episodeScreen struct {
 	// s searches the highlighted title by name. For specials with no kitsu
 	// entry, whose episode number may not be the one releases use.
 	byName bool
+	only   []stremio.Video // list just these; sm stays whole, as the account counts by it
 	eps    []stremio.Video
 
 	// Resume target, set when arriving from continue-watching.
+	autoOpen    bool // go on to autoEpisode's streams
 	autoEpisode int
 	autoResume  float64
 	autoDone    bool
@@ -368,6 +405,9 @@ func (s *episodeScreen) syncInfo() tea.Cmd {
 
 func (s *episodeScreen) Init() tea.Cmd {
 	id, m, sm, season, key := s.id, s.show, s.sm, s.season, ctx.cfg.OmdbKey
+	if s.only != nil {
+		sm.Videos = s.only
+	}
 	return tea.Batch(
 		s.busy.start("loading episodes…"),
 		func() tea.Msg {
@@ -399,14 +439,26 @@ func (s *episodeScreen) SetSize(w, h int) {
 	s.layout()
 }
 
+// favName is what f here favourites. Season 0 stands for the whole show.
+func (s *episodeScreen) favName() string {
+	if s.season == 0 {
+		return s.show.Name
+	}
+	return fmt.Sprintf("%s S%02d", s.show.Name, s.season)
+}
+
 func (s *episodeScreen) Footer() string {
+	fav := "favourite season"
+	if s.season == 0 {
+		fav = "favourite show"
+	}
 	keys := [][2]string{{"enter", "streams"}}
 	if s.byName {
 		keys = append(keys, [2]string{"s", "search by name"})
 	}
 	keys = append(keys,
 		[2]string{"i", "toggle info"},
-		[2]string{"f", "favourite season"},
+		[2]string{"f", fav},
 		[2]string{"w", "mark watched"},
 		[2]string{"W", "mark whole season"},
 		[2]string{"/", "filter"},
@@ -474,7 +526,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		// off on. Doing it here rather than in the menu means the season and
 		// episode screens end up on the stack underneath, so backing out of
 		// the stream picker lands on the episode list like it used to.
-		if s.autoEpisode > 0 && !s.autoDone {
+		if s.autoOpen && !s.autoDone {
 			s.autoDone = true
 			for i, v := range s.eps {
 				if v.Episode == s.autoEpisode {
@@ -527,9 +579,9 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				Name: s.show.Name, ID: s.show.ID, Type: s.show.Type,
 				Source: s.show.Source, Year: s.show.Year, Season: s.season, Base: s.show.Base,
 			}) {
-				return s, toast(fmt.Sprintf("favourited %s S%02d", s.show.Name, s.season))
+				return s, toast("favourited " + s.favName())
 			}
-			return s, toast(fmt.Sprintf("removed %s S%02d from favourites", s.show.Name, s.season))
+			return s, toast("removed " + s.favName() + " from favourites")
 		case "w":
 			if i := s.list.Selected(); i >= 0 {
 				v := s.eps[i]
@@ -555,7 +607,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				}
 
 				now := store.ToggleWatchedByEpisode(e)
-				account.Mark(account.TrackFor(s.show.ID, s.show.Name, "series", v.ID, &q), []string{v.ID}, now)
+				accountMark(account.TrackFor(s.show.ID, s.show.Name, "series", v.ID, &q), []string{v.ID}, now)
 				s.rebuild()
 				s.list.Focus(i)
 				if now {
@@ -634,7 +686,7 @@ func toggleSeason(show stremio.Meta, sm stremio.SeriesMeta, season int, eps []st
 
 // markSeason sets a season watched or not, here and on the account.
 func markSeason(show stremio.Meta, sm stremio.SeriesMeta, season int, eps []stremio.Video, on bool) {
-	store.SetSeasonWatched(show, season, eps, on)
+	store.SetSeasonWatched(show, season, eps, sm.Videos, on)
 	if on {
 		eps = stremio.Aired(eps)
 	}

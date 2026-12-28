@@ -2,6 +2,7 @@ package store
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -52,8 +53,8 @@ func SafeName(s string) string {
 // Naming is pattern-driven so it can be changed without a rebuild.
 // Placeholders: {title} {year} {show} {season} {episode}
 //
-// Either slash makes a folder separator. When "organise downloads" is off only the
-// last segment is used, so one setting controls depth for both patterns.
+// Either slash makes a folder separator. With "organise downloads" off the
+// name is one segment, see FlatPattern.
 const (
 	DefaultMoviePattern   = "Movies/({year}) {title}"
 	DefaultEpisodePattern = "{show}/Season {season}/{episode} {title}"
@@ -95,6 +96,26 @@ func ExpandPattern(pattern string, vals map[string]string) []string {
 		}
 	}
 	return segs
+}
+
+var placeholder = regexp.MustCompile(`\{\w+\}`)
+
+// FlatPattern is pattern without its folders. One with a placeholder the file
+// name lacks goes in front of the name, or episode 1 of every show would be
+// the same file.
+func FlatPattern(pattern string) string {
+	segs := strings.FieldsFunc(pattern, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(segs) == 0 {
+		return ""
+	}
+	name := segs[len(segs)-1]
+	var keep []string
+	for _, seg := range segs[:len(segs)-1] {
+		if slices.ContainsFunc(placeholder.FindAllString(seg, -1), func(p string) bool { return !strings.Contains(name, p) }) {
+			keep = append(keep, seg)
+		}
+	}
+	return strings.Join(append(keep, name), " - ")
 }
 
 // MaxNameBytes is the longest file or folder name Linux and macOS accept.

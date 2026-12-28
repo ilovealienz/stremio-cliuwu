@@ -23,8 +23,10 @@ type Remote struct {
 	Season, Episode int  // of VideoID, when its id says
 	Known           bool // Season and Episode are set
 	Pos, Dur        float64
+	OldPos, OldDur  float64 // instead of Pos on a title taken out of the Library
 	Watched, Played bool
 	Next            bool   // VideoID is only next to watch: nothing of it played
+	Start           bool   // VideoID is next to watch, whatever else was played
 	Bits            string // the account's watched episodes, read later
 	NoTicks         bool   // Bits has none watched
 	Library         bool   // in the account's Library: a favourite
@@ -126,9 +128,15 @@ func ApplyRemote(items []Remote) int {
 				sh.Eps[key] = e
 			}
 			e.W = e.W || it.Watched // the account never unticks here: it may just not know
+			e.O = e.O && !it.Watched
 			// Played here since both the last sync and the last play there: the
 			// account changed for something else, such as its Library.
-			if it.LastWatched == 0 && (it.Pos > 0 || e.P == 0) || past(e.T) <= it.Since || past(e.T) <= it.LastWatched {
+			// Only next to watch there: nothing says the place here is old.
+			keep := it.Start && e.P > 0 && !e.W
+			if !keep && (it.LastWatched == 0 && (it.Pos > 0 || e.P == 0) || past(e.T) <= it.Since || past(e.T) <= it.LastWatched) {
+				if e.P > 0 && it.OldPos > 0 { // being watched here: that goes on
+					it.Pos, it.Dur = it.OldPos, it.OldDur
+				}
 				e.P, e.D = it.Pos, max(it.Dur, e.D)
 				e.T = it.At
 			}
@@ -401,7 +409,7 @@ func ApplyRemoteBits(id, field string, watched map[[2]int]bool) {
 			e = &epState{}
 			sh.Eps[key] = e
 		}
-		e.W, e.T, e.K = w, at, 0
+		e.W, e.T, e.K, e.O = w, at, 0, false
 	}
 	hist.touch()
 }
@@ -417,10 +425,12 @@ type Local struct {
 	MovieAt                      int64 // when
 	Season, Episode              int   // the episode to resume, or last played
 	Pos, Dur                     float64
-	Done                         bool   // that episode, or the film, is finished
-	Acc                          string // the account it was synced with, if any
-	Synced                       bool   // its history, not only a favourite of it, is an account's
-	Listed                       bool   // by LocalTitles
+	Done                         bool             // that episode, or the film, is finished
+	Acc                          string           // the account it was synced with, if any
+	Synced                       bool             // its history, not only a favourite of it, is an account's
+	Out                          int64            // when it was first changed signed out of Acc, 0 if it wasn't
+	Unsent                       map[[2]int]int64 // of that, what hasn't gone up, and when it changed. A film is 0:0
+	Listed                       bool             // by LocalTitles
 }
 
 // LocalTitles lists the movies and series in history, and whole-title
@@ -441,10 +451,16 @@ func LocalTitles() []Local {
 			continue
 		}
 		l := Local{ID: id, Name: sh.Name, Type: sh.Type, Source: sh.Source, Base: sh.Base,
-			At: sh.latest(), LastWatched: past(sh.SeenAt), Acc: sh.Acc, Synced: sh.Acc != "", Listed: true}
+			At: sh.latest(), LastWatched: past(sh.SeenAt), Acc: sh.Acc, Synced: sh.Acc != "", Out: sh.Out, Listed: true}
 		var cur *epState
 		for k, e := range sh.Eps {
 			s, ep := parseEpKey(k)
+			if e.O && sh.Out > 0 {
+				if l.Unsent == nil {
+					l.Unsent = map[[2]int]int64{}
+				}
+				l.Unsent[[2]int{s, ep}] = e.T
+			}
 			switch {
 			case sh.Type == "movie":
 				if e.W {
@@ -454,7 +470,9 @@ func LocalTitles() []Local {
 				l.Watched = append(l.Watched, [2]int{s, ep})
 				l.WatchedAt = append(l.WatchedAt, past(e.tickedAt()))
 			}
-			if t := past(e.T); cur == nil || t > past(cur.T) || t == past(cur.T) && k > epKey(l.Season, l.Episode) {
+			// A season ticked in one go has one time: the last episode counts.
+			if t := past(e.T); cur == nil || t > past(cur.T) || t == past(cur.T) &&
+				cmp.Or(cmp.Compare(s, l.Season), cmp.Compare(ep, l.Episode)) > 0 {
 				cur, l.Season, l.Episode = e, s, ep
 			}
 		}
@@ -484,6 +502,19 @@ func LocalTitles() []Local {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// Sent notes what of title id went up to its account, unless changed since.
+func Sent(id string, eps map[[2]int]int64) {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	hist.load()
+	for se, t := range eps {
+		if e := hist.ep(hist.alias(id), epKey(se[0], se[1])); e != nil && e.O && e.T == t {
+			e.O = false
+			hist.touch()
+		}
+	}
 }
 
 // AnimeApart keeps an anime and its imdb title as two titles here.
@@ -636,6 +667,18 @@ func (h *historyStore) localID(tt, video string) string {
 	return best
 }
 
+// join makes a title watched signed out one of to's account, before the two
+// are merged: what it has is still to be sent there.
+func (sh *showState) join(to *showState) {
+	if to.Acc != mixed {
+		for _, e := range sh.Eps {
+			e.O = true
+		}
+		to.Out = cmp.Or(to.Out, time.Now().Unix())
+	}
+	sh.Acc, sh.Out = to.Acc, to.Out
+}
+
 // Fold merges the title under video's imdb id into id, an anime the account
 // also has it as.
 func Fold(id, video string) {
@@ -684,10 +727,16 @@ func (h *historyStore) fold(id, video string) string {
 	sh := h.show(id, stremio.Meta{})
 	sh.Name = cmp.Or(sh.Name, old.Name)
 	switch {
-	case isNew || old.Acc == "":
-		sh.Acc = old.Acc
-	case sh.Acc != "" && sh.Acc != old.Acc:
-		sh.Acc = mixed
+	case isNew:
+		sh.Acc, sh.Out = old.Acc, old.Out
+	case old.Acc == sh.Acc:
+		sh.Out = cmp.Or(min(sh.Out, old.Out), max(sh.Out, old.Out))
+	case old.Acc == "":
+		old.join(sh)
+	case sh.Acc == "":
+		sh.join(old)
+	default:
+		sh.Acc, sh.Out = mixed, 0
 	}
 	for k, e := range old.Eps {
 		cur := sh.Eps[k]
@@ -698,10 +747,11 @@ func (h *historyStore) fold(id, video string) string {
 					k = max(k, x.tickedAt())
 				}
 			}
-			w := cur.W || e.W
+			w, o := cur.W || e.W, cur.O || e.O
 			if cur.T >= e.T {
 				e = cur
 			}
+			e.O = o
 			if e.W, e.K = w, k; k == e.T {
 				e.K = 0
 			}

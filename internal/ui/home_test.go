@@ -123,3 +123,31 @@ func TestMenuCursorStaysWhenResumeAppears(t *testing.T) {
 		t.Fatalf("moved from %q to %q", was, now)
 	}
 }
+
+// ctrl+q twice asks once.
+func TestQuitAsksOnce(t *testing.T) {
+	r := smokeApp(t, 100, 30)
+	r.do(push(newChoice("quit", "stop watching and quit?", "quit", "stay", nil, nil)), 0)
+	n := len(r.a.stack)
+	cmd, handled := r.a.globalKey(tea.KeyMsg{Type: tea.KeyCtrlQ})
+	if cmd != nil || !handled || len(r.a.stack) != n {
+		t.Fatalf("cmd %v, handled %v, %d screens", cmd != nil, handled, len(r.a.stack))
+	}
+}
+
+// One of each reads as one.
+func TestPanelWordsForOne(t *testing.T) {
+	smokeApp(t, 100, 30)
+	p := newContinuePanel()
+	p.w = 60
+	p.stats = store.Stats{Episodes: 1, Films: 1, Shows: 1}
+	if got := stripANSI(strings.Join(p.statsLines(), "")); strings.TrimRight(got, " ") != "1 episode  ·  1 film  ·  1 show" {
+		t.Errorf("%q", got)
+	}
+	s := newMenuScreen()
+	s.panel.on = true
+	s.panel.actions = make([]panelAction, 1)
+	if f := stripANSI(s.Footer()); strings.Contains(f, "1-1") || !strings.Contains(f, "1=resume") {
+		t.Errorf("%q", f)
+	}
+}

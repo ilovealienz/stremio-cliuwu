@@ -36,8 +36,14 @@ var HTTPClient = &http.Client{
 		ForceAttemptHTTP2:   true,
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     90 * time.Second, // unset kept every addon's connection open all session
+		HTTP2:               PingHTTP2,
 	},
 }
+
+// PingHTTP2 drops a connection that has gone dead, such as after a VPN or
+// network change. HTTP/2 would go on using it, and every request to that host
+// time out, for up to 15 minutes.
+var PingHTTP2 = &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second}
 
 // Redirect follows up to ten redirects, as Go does, but without telling the
 // next host where from: the URL can carry a key. A Referer that was asked for

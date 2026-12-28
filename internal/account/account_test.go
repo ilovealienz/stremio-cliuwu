@@ -308,6 +308,7 @@ func setup(t testing.TB) *fakeAPI {
 	expired.Store(false)
 	forgetSeen(true)
 	met.Clear()
+	stamped.Clear()
 	cur.Store(&Session{Key: "k"})
 	t.Cleanup(func() { cur.Store(nil) })
 	return f

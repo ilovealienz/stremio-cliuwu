@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -222,29 +223,30 @@ var imdbIDRe = regexp.MustCompile(`^(?:(?:https?://)?(?:www\.|m\.)?imdb\.com/(?:
 // Catalog search matches on name, so an id finds nothing there. The meta
 // endpoint takes the id instead. It needs a type and the id does not say
 // which, so both are tried and whichever answers is used.
-func SearchByID(addons []Addon, id string) []Meta {
+func SearchByID(addons []Addon, id string) ([]Meta, error) {
+	var failed error
 	for _, t := range []string{"series", "movie"} {
-		d, ok := GetMetaDetail(addons, t, id, "")
+		d, ok, err := metaDetail(addons, t, id, "", true)
 		if !ok || d.Name == "" {
+			failed = cmp.Or(failed, err)
 			continue
 		}
 		src := "movie"
 		if t == "series" {
 			src = "show"
 		}
-		return []Meta{{
-			ID: id, Type: t, Name: d.Name,
-			Year: d.ReleaseInfo, ReleaseInfo: d.ReleaseInfo, Source: src,
-		}}
+		m := Meta{ID: id, Type: t, Name: d.Name, ReleaseInfo: d.ReleaseInfo}
+		m.normalize(src, "")
+		return []Meta{m}, nil
 	}
-	return nil
+	return nil, failed
 }
 
 // Search asks every searchable catalog. The error is set only when every one
 // of them failed, so "nothing found" means nothing was found.
 func Search(addons []Addon, query string) ([]Meta, error) {
 	if m := imdbIDRe.FindStringSubmatch(strings.TrimSpace(query)); m != nil {
-		return SearchByID(addons, m[1]+m[2]), nil
+		return SearchByID(addons, m[1]+m[2])
 	}
 
 	q := strings.TrimSpace(query)
@@ -298,7 +300,8 @@ func Search(addons []Addon, query string) ([]Meta, error) {
 		}
 	}
 
-	if len(merged) > 0 { // nothing found looks the same as every addon failing
+	// Not a list an addon was missing from: searching again asks it again.
+	if len(merged) > 0 && !slices.ContainsFunc(errs, unreachable) {
 		cacheSearch.Set(key, merged)
 	}
 	for _, err := range errs {
@@ -391,6 +394,7 @@ type metaCall struct {
 	done chan struct{}
 	d    MetaDetail
 	ok   bool
+	err  error
 }
 
 // GetMetaDetail fetches the full meta object for one title, asking whichever
@@ -401,31 +405,37 @@ func GetMetaDetail(addons []Addon, mediaType, id, hint string) (MetaDetail, bool
 
 // FetchMetaDetail is GetMetaDetail with the negative cache optional; preload skips it.
 func FetchMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (MetaDetail, bool) {
+	d, ok, _ := metaDetail(addons, mediaType, id, hint, negative)
+	return d, ok
+}
+
+// metaDetail also gives the error when no addon could be reached.
+func metaDetail(addons []Addon, mediaType, id, hint string, negative bool) (MetaDetail, bool, error) {
 	key := mediaType + ":" + id
 	if v, ok := CacheMetaDetail.Get(key); ok {
-		return v, v.ID != ""
+		return v, v.ID != "", nil
 	}
 
 	metaFlight.mu.Lock()
 	if c, busy := metaFlight.calls[key]; busy {
 		metaFlight.mu.Unlock()
 		<-c.done
-		return c.d, c.ok
+		return c.d, c.ok, c.err
 	}
 	c := &metaCall{done: make(chan struct{})}
 	metaFlight.calls[key] = c
 	metaFlight.mu.Unlock()
 
-	c.d, c.ok = loadMetaDetail(addons, mediaType, id, hint, negative)
+	c.d, c.ok, c.err = loadMetaDetail(addons, mediaType, id, hint, negative)
 
 	metaFlight.mu.Lock()
 	delete(metaFlight.calls, key)
 	metaFlight.mu.Unlock()
 	close(c.done)
-	return c.d, c.ok
+	return c.d, c.ok, c.err
 }
 
-func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (MetaDetail, bool) {
+func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (MetaDetail, bool, error) {
 	key := mediaType + ":" + id
 
 	// The first addon to answer wins, but cinemeta lags on new releases and
@@ -433,6 +443,8 @@ func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (
 	// both. So keep asking until the gaps are filled, and stop as soon as
 	// they are — for anything cinemeta knows about, that's one request.
 	var best MetaDetail
+	var failed error
+	answered := false
 
 	ask := func(bases []string) {
 		for _, base := range bases {
@@ -443,7 +455,13 @@ func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (
 				Meta MetaDetail `json:"meta"`
 			}
 			u := Resource(base, fmt.Sprintf("/meta/%s/%s.json", url.PathEscape(mediaType), url.PathEscape(id)))
-			if GetJSON(u, &resp) != nil || resp.Meta.Name == "" {
+			err := GetJSON(u, &resp)
+			if unreachable(err) {
+				failed = cmp.Or(failed, err)
+				continue
+			}
+			answered = true
+			if err != nil || resp.Meta.Name == "" {
 				continue
 			}
 
@@ -468,13 +486,16 @@ func loadMetaDetail(addons []Addon, mediaType, id, hint string, negative bool) (
 
 	if best.Name != "" {
 		CacheMetaDetail.Set(key, best)
-		return best, true
+		return best, true, nil
 	}
 
-	if negative {
+	if negative && failed == nil {
 		CacheMetaDetail.Set(key, MetaDetail{}) // don't re-ask
 	}
-	return MetaDetail{}, false
+	if answered {
+		failed = nil
+	}
+	return MetaDetail{}, false, failed
 }
 
 // GetSeriesMeta fetches the episode list, asking each capable addon in turn
@@ -586,7 +607,9 @@ func GetSeasonEpisodes(m Meta, season int, sm SeriesMeta, omdbKey string) []Vide
 			if e.Title != "" && e.Title != "N/A" {
 				v.Title = e.Title
 			}
-			if e.Released != "" && e.Released != "N/A" {
+			// Its dates have no time, so they can be a day early: not for one
+			// the addon says is still to come.
+			if e.Released != "" && e.Released != "N/A" && VideoAired(v) {
 				v.Released = e.Released
 			}
 			byEp[n] = v

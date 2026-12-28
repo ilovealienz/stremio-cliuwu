@@ -269,6 +269,10 @@ type HistoryEntry struct {
 	NextReleased string `json:"next_released,omitempty"`
 }
 
+// IsFilm tells a film from an episode. Season 0 alone doesn't: it's also the
+// specials. Episode 0 alone doesn't either: some seasons start on it.
+func (e HistoryEntry) IsFilm() bool { return e.Season <= 0 && e.Episode <= 0 }
+
 type HistoryList struct {
 	Items []HistoryEntry `json:"items"`
 }
