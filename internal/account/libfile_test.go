@@ -83,7 +83,7 @@ func TestDeletedLibraryStaysGone(t *testing.T) {
 			}
 			old := time.Now().Add(-time.Hour)
 			f.items[id] = accItem(id, "library", iso(old), fmt.Sprintf(`{"timeOffset":%d,"duration":1440000,"lastWatched":%q,"video_id":%q}`, place, iso(old), vid))
-			store.Open("one"+id, "")
+			store.Open(fmt.Sprintf("one%d", runs), "")
 			t.Cleanup(func() { store.Open("", "") })
 			if Pull(true); !row(id) || !home(id) {
 				t.Fatal("not in history to begin with")
@@ -121,7 +121,7 @@ func TestDeletedLibraryStaysGone(t *testing.T) {
 				t.Error("back once the account changed it")
 			}
 
-			store.Open("two"+id, "") // signed in again
+			store.Open(fmt.Sprintf("two%d", runs), "") // signed in again
 			forgetSeen(true)
 			if Pull(true); row(id) {
 				t.Error("back at a new sign-in")
