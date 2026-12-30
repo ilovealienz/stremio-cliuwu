@@ -30,3 +30,25 @@ func TestCommonPrefixWholeCharacters(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Typing a filter puts the cursor on the first match, wherever it was before.
+func TestFilterStartsAtFirstMatch(t *testing.T) {
+	for _, from := range []int{1, 2, 4} {
+		l := newList()
+		l.SetSize(80, 20)
+		l.SetItems([]Item{{Label: "account", Header: true}, {Label: "sign in"}, {Label: "sync now"}, {Label: "auto sync"}, {Label: "sync log"}})
+		l.Focus(from)
+		l.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+		for _, r := range "sync" {
+			l.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+		if it, _ := l.SelectedItem(); it.Label != "sync now" {
+			t.Errorf("from row %d: on %q, want sync now", from, it.Label)
+		}
+		l.Update(tea.KeyMsg{Type: tea.KeyDown})
+		l.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if it, _ := l.SelectedItem(); it.Label != "sync now" {
+			t.Errorf("from row %d: enter moved to %q", from, it.Label)
+		}
+	}
+}

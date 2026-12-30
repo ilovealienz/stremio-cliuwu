@@ -64,7 +64,7 @@ func probe(ctx context.Context, link string, headers map[string]string) (final, 
 		req.Header.Set("Range", "bytes=0-0")
 		res, err := client.Do(req)
 		if err != nil {
-			return "", "", 0, false, linkErr(err)
+			return "", "", 0, false, lost(err)
 		}
 		res.Body.Close()
 
@@ -314,6 +314,10 @@ func aria2Error(st aria2Status) error {
 		return errors.New("the link may have expired — press R on the stream list to refetch")
 	case st.ErrorCode == "9":
 		return errDiskFull
+	case st.ErrorCode == "2", st.ErrorCode == "6", st.ErrorCode == "19", st.ErrorCode == "1" && !strings.Contains(msg, "aborted"):
+		// A lost connection is often "1", for unknown, too. The next try's
+		// probe says if it's the link.
+		return lostErr{errors.New("aria2c: " + cmp.Or(msg, "the connection was lost")), false}
 	}
 	if msg == "" {
 		msg = "error " + st.ErrorCode

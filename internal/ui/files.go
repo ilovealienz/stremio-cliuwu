@@ -428,7 +428,11 @@ func (s *fileListScreen) queue(picked []int) tea.Cmd {
 	}
 	if slices.ContainsFunc(picked, func(i int) bool { return s.videos[i].URL() == "" }) && !s.asked {
 		s.asked = true // once: those still without one are skipped
-		return s.withLinks(picked, func() tea.Cmd { s.asked = false; return s.queue(picked) })
+		return s.withLinks(picked, func() tea.Cmd {
+			cmd := s.queue(picked)
+			s.asked = false
+			return cmd
+		})
 	}
 
 	names := s.rel

@@ -101,3 +101,35 @@ func TestWatchOrderDeletedWithoutItsList(t *testing.T) {
 		t.Errorf("deleting the order changed the show: %s", got)
 	}
 }
+
+// Two stops of one show both waiting: the older one going up first leaves the
+// newer one's place to go.
+func TestOlderStopLeavesTheNewer(t *testing.T) {
+	f := setup(t)
+	send := func(after time.Duration, gets int) {
+		t.Helper()
+		advance(after)
+		wake()
+		for end := time.Now().Add(5 * time.Second); f.count("datastoreGet") < gets || busy.Load(); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("not tried %d times", gets)
+			}
+		}
+	}
+	first, next := show(), show()
+	first.VideoID, first.Next = "tt1:1:1", "tt1:1:2"
+	f.fail(1000)
+	Finished(first, 1500)
+	send(0, 1) // again at 30 s
+	advance(29 * time.Second)
+	Progress(next, 600, 1500, true)
+	send(0, 2)              // again at 59 s
+	send(2*time.Second, 3)  // the first, then at 151 s
+	send(30*time.Second, 4) // the next, then at 181 s
+	f.fail(0)
+	send(92*time.Second, 5)
+	send(time.Hour, 6)
+	if got := f.place("tt1"); got != "tt1:1:2 600" {
+		t.Errorf("the account is at %s", got)
+	}
+}

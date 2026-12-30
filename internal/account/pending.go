@@ -24,6 +24,8 @@ type savedMark struct {
 	Op    int      `json:"op,omitempty"`
 	Made  int64    `json:"made,omitempty"` // ms
 	List  int      `json:"list,omitempty"` // T.Videos is Lists[List-1]
+	Pos   float64  `json:"pos,omitempty"`
+	Dur   float64  `json:"dur,omitempty"`
 }
 
 // savedVideo is what a mark needs of an episode. A long show's full list is
@@ -79,7 +81,7 @@ func savePending() {
 	}
 	q := savedQueue{Acc: Current().Tag(), Marks: make([]savedMark, len(all))}
 	for i, m := range all {
-		s := savedMark{T: m.t, IDs: m.ids, On: m.on, IsAll: m.isAll, Exact: m.exact, Op: m.op}
+		s := savedMark{T: m.t, IDs: m.ids, On: m.on, IsAll: m.isAll, Exact: m.exact, Op: m.op, Pos: m.pos, Dur: m.dur}
 		if !m.made.IsZero() {
 			s.Made = m.made.UnixMilli()
 		}
@@ -194,7 +196,7 @@ func addPending(b []byte, at time.Time) {
 		if s.List > 0 && s.List <= len(lists) {
 			s.T.Videos = lists[s.List-1]
 		}
-		old[i] = mark{t: s.T, ids: s.IDs, on: s.On, isAll: s.IsAll, exact: s.Exact, op: s.Op, made: at, old: true}
+		old[i] = mark{t: s.T, ids: s.IDs, on: s.On, isAll: s.IsAll, exact: s.Exact, op: s.Op, made: at, old: true, pos: s.Pos, dur: s.Dur}
 		if s.Made > 0 {
 			old[i].made = time.UnixMilli(s.Made)
 		}

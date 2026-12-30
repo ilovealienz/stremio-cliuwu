@@ -275,18 +275,28 @@ func (s *historyScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 				},
 				func() { forgetEpisode(e, ctx.addons) })
 		case "D":
+			key := account.Current().Key
 			clear := func() tea.Cmd {
+				if account.Current().Key != key { // "remove" got done: it's another history
+					return toastErr("signed out meanwhile, nothing was cleared")
+				}
 				store.ClearAllHistory()
 				s.rebuild()
 				return toast("history cleared")
 			}
 			question := "clear the entire watch history? favourites stay."
+			if account.Expired() {
+				question = "clear the entire watch history on this device only? stremio's stays, the sign-in there expired."
+			}
 			if !accountOn() {
 				return s, push(newDestructive("clear history", question, "clear", clear))
 			}
 			return s, push(newPick("clear history", question,
 				pickOption{label: "on this device", do: clear},
 				pickOption{label: "on this device and on stremio for " + account.Current().Label(), wait: accountWait, do: func() tea.Cmd {
+					if account.Current().Key != key {
+						return clear()
+					}
 					writing.Add(1)
 					return tea.Batch(clear(), func() tea.Msg {
 						defer writing.Add(-1)
@@ -319,7 +329,7 @@ func (s *historyScreen) remove(title, question string, confirm bool, local func(
 	both := func() tea.Cmd { remote(); return local() }
 	mode := ctx.cfg.AccountDeletes
 	switch {
-	case !accountOn() || mode == "never":
+	case account.Current().Key == "" || mode == "never": // expired, it waits
 		if confirm {
 			return push(newDestructive(title, question, "remove", local))
 		}
@@ -741,21 +751,49 @@ func (s *settingsScreen) prompt(title, placeholder, current string, set func(str
 func (s *settingsScreen) rebuild() {
 	c := *ctx.cfg
 
+	on := ""
+	if i := s.list.Selected(); i >= 0 && i < len(s.rows) {
+		on = s.rows[i].label
+	}
+
+	in := account.Current().Key != ""
+	autoSync := settingRow{label: "auto sync", sub: "off: nothing goes to or from stremio until you sync now",
+		badge: onOff(!c.AccountManual), act: func() tea.Cmd {
+			ctx.cfg.AccountManual = !ctx.cfg.AccountManual
+			return s.save()
+		}}
 	s.rows = []settingRow{
 		{head: "stremio account"},
 	}
-	if account.Current().Key == "" {
-		s.rows = append(s.rows, settingRow{label: "sign in", sub: "what you play here shows on stremio", badge: accountBadge(),
-			act: func() tea.Cmd { return push(newAccountScreen()) }})
+	if !in {
+		s.rows = append(s.rows,
+			settingRow{label: "sign in", sub: "what you play here shows on stremio", badge: accountBadge(),
+				act: func() tea.Cmd { return push(newAccountScreen()) }},
+			autoSync)
 	} else {
 		sync := ""
 		if syncing.Load() {
 			sync = grey("syncing…")
 		}
+		sub := "what you play here shows on stremio"
+		if account.Expired() {
+			sub = "enter to sign in again, what changed here is sent then"
+		}
 		s.rows = append(s.rows,
-			settingRow{label: "account", sub: "what you play here shows on stremio", badge: accountBadge(),
-				act: func() tea.Cmd { return nil }})
-		if sess := account.Current(); sess.Profile != "" {
+			settingRow{label: "account", sub: sub, badge: accountBadge(),
+				act: func() tea.Cmd {
+					if !account.Expired() {
+						return nil
+					}
+					if why := blocked(); why != "" {
+						return toastErr(why)
+					}
+					return push(newAccountScreen())
+				}},
+			settingRow{label: "sync now", sub: "send what changed here and fetch what changed there", badge: sync,
+				act: func() tea.Cmd { cmd := startSync(); s.rebuild(); return cmd }},
+			autoSync)
+		if account.Current().Profile != "" {
 			s.rows = append(s.rows,
 				settingRow{label: "switch profile", sub: "each has its own history and favourites",
 					act: func() tea.Cmd { return push(newProfilesScreen(account.Current(), false)) }},
@@ -765,18 +803,11 @@ func (s *settingsScreen) rebuild() {
 						return s.save()
 					}})
 		}
-		s.rows = append(s.rows,
-			settingRow{label: "sync now", sub: "send what changed here and fetch what changed there", badge: sync,
-				act: func() tea.Cmd { cmd := startSync(); s.rebuild(); return cmd }},
-			settingRow{label: "sign out", sub: "of " + account.Current().Label() + " on this device",
-				act: func() tea.Cmd {
-					return push(newDestructive("sign out", "sign out of "+account.Current().Label()+"?", "sign out", signOut))
-				}})
 	}
 	s.rows = append(s.rows, []settingRow{
-		{label: "auto sync", sub: "off: nothing goes to or from stremio until you sync now",
-			badge: onOff(!c.AccountManual), act: func() tea.Cmd {
-				ctx.cfg.AccountManual = !ctx.cfg.AccountManual
+		{label: "history deletes", sub: "whether deleting history here also deletes it on stremio",
+			badge: deletesBadge(c.AccountDeletes), act: func() tea.Cmd {
+				ctx.cfg.AccountDeletes = nextDeletes(ctx.cfg.AccountDeletes)
 				return s.save()
 			}},
 		{label: "anime on stremio", sub: "kitsu: under kitsu ids, which stremio shows with the anime kitsu addon",
@@ -789,12 +820,16 @@ func (s *settingsScreen) rebuild() {
 				ctx.cfg.AnimeApart = !ctx.cfg.AnimeApart
 				return s.save()
 			}},
-		{label: "history deletes", sub: "whether deleting history here also deletes it on stremio",
-			badge: deletesBadge(c.AccountDeletes), act: func() tea.Cmd {
-				ctx.cfg.AccountDeletes = nextDeletes(ctx.cfg.AccountDeletes)
-				return s.save()
-			}},
 	}...)
+	if in {
+		s.rows = append(s.rows, settingRow{label: "sign out", sub: "of " + account.Current().Label() + " on this device",
+			act: func() tea.Cmd {
+				if mpvOpen() { // or it goes on to the next account
+					return toastErr(stopFirst)
+				}
+				return push(newDestructive("sign out", "sign out of "+account.Current().Label()+"?", "sign out", signOut))
+			}})
+	}
 	s.rows = append(s.rows, []settingRow{
 		{head: ""},
 		{head: "playback"},
@@ -1056,13 +1091,13 @@ func (s *settingsScreen) rebuild() {
 	}
 	s.list.SetItems(items)
 	// Signing in or out changes the account rows: the cursor goes to the first.
-	if in := account.Current().Key != ""; in != s.signedIn {
-		if s.built {
-			s.list.Focus(1)
-		}
-		s.signedIn = in
+	// Otherwise it stays on its row, wherever that is now.
+	if s.built && in != s.signedIn {
+		s.list.Focus(1)
+	} else if on != "" {
+		s.list.Focus(slices.IndexFunc(s.rows, func(r settingRow) bool { return r.label == on }))
 	}
-	s.built = true
+	s.signedIn, s.built = in, true
 }
 
 func (s *settingsScreen) Update(msg tea.Msg) (screen, tea.Cmd) {

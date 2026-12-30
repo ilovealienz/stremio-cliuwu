@@ -108,3 +108,34 @@ func TestWatchedWhileManual(t *testing.T) {
 		t.Errorf("ticked %v, want %v", got, want)
 	}
 }
+
+// Finished, started again and finished: the place it was left at in between
+// isn't what the account ends up with.
+func TestFinishedAgainWhileExpired(t *testing.T) {
+	f := profileSetup(t)
+	openAs(t, "deez", "")
+	film := Track{ShowID: "tt501", VideoID: "tt501", Name: "Film", Type: "movie"}
+	f.set(func() { f.errCode = 1 })
+	Library(Track{ShowID: "tt502", VideoID: "tt502", Name: "Other", Type: "movie"}, true)
+	Flush(time.Second)
+	if !Expired() {
+		t.Fatal("not expired")
+	}
+	Finished(film, 6000)
+	Progress(film, 6000, 6000, true)
+	advance(time.Hour)
+	Progress(film, 1300, 6000, true)
+	advance(time.Hour)
+	Finished(film, 6000)
+	Progress(film, 6000, 6000, true)
+	f.set(func() { f.errCode = 0 })
+	openAs(t, "deez", "")
+	advance(time.Minute)
+	Flush(time.Second)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it, err := parseItem(f.profiles["deez"].items["tt501"], Track{}, time.Time{})
+	if err != nil || it.st.TimesWatched != 2 || it.st.TimeOffset != 0 {
+		t.Errorf("%+v, %v", it.st, err)
+	}
+}

@@ -22,6 +22,7 @@ type Remote struct {
 	VideoID         string
 	Season, Episode int  // of VideoID, when its id says
 	Known           bool // Season and Episode are set
+	Part            bool // they are a kitsu part's own, whose show hadn't loaded
 	Pos, Dur        float64
 	OldPos, OldDur  float64 // instead of Pos on a title taken out of the Library
 	Watched, Played bool
@@ -29,7 +30,10 @@ type Remote struct {
 	Start           bool   // VideoID is next to watch, whatever else was played
 	Bits            string // the account's watched episodes, read later
 	NoTicks         bool   // Bits has none watched
+	Item            string // the account item Bits is from, when it has another title's episodes
 	Library         bool   // in the account's Library: a favourite
+	Idle            bool   // VideoID has no place there, nor is it finished: deleted or taken out of Continue Watching
+	Left            bool   // a show taken out of the Library since
 }
 
 // past is t, or 0 for a time still to come: the clock was wrong then, and
@@ -82,16 +86,29 @@ func ApplyRemote(items []Remote) int {
 		}
 		old := hist.data.Shows[it.ID]
 		if it.NoTicks {
-			bits = old.dropBits(it.Bits) || bits
+			bits = old.dropBits(it.Bits, it.Item) || bits
 			it.Bits = ""
 		}
 		// A library played there gets a row, even with nothing to resume: it
 		// opens to its list.
 		row := it.Type == "other" && it.Played && !hist.showInRecent(it.ID)
 		// Next up from an episode finished on another device. A Library change
-		// doesn't bring back a deleted show, and a row here may lead to it already.
+		// doesn't bring back a deleted show, and a row here may lead to it already,
+		// but not one of an episode left part way here and finished there since.
+		same := old != nil && old.latest() <= it.Since // nothing new here: its place there is the one to go on from
 		next := it.Next && !hist.deleted(it.ID, it.LastWatched) && !slices.ContainsFunc(hist.data.Recent, func(r recentEntry) bool {
-			return r.ShowID == it.ID && r.NextVideoID == it.VideoID
+			if r.ShowID != it.ID || r.NextVideoID != it.VideoID || r.Off {
+				return false
+			}
+			if same {
+				e := old.Eps[epKey(r.Season, r.Episode)]
+				return e != nil && e.W
+			}
+			if r.At >= it.LastWatched || old == nil {
+				return true
+			}
+			e := old.Eps[epKey(r.Season, r.Episode)]
+			return e != nil && (e.W || past(e.T) >= it.LastWatched)
 		})
 		// Saved by a version without next-up rows.
 		lost := next && !hist.showInRecent(it.ID)
@@ -100,7 +117,7 @@ func ApplyRemote(items []Remote) int {
 		if old != nil && !row && !lost && old.latest() >= it.At && (key == "" || old.Eps[key] != nil && past(old.Eps[key].T) >= it.At ||
 			it.Type == "movie") {
 			if it.Type == "series" && it.Bits != "" {
-				old.addBits(it.Bits, it.At) // ticks from there still add up
+				old.addBits(it.Bits, it.At, it.Item) // ticks from there still add up
 				bits = true
 			}
 			if e := old.Eps[key]; it.Type == "movie" && it.Watched && e != nil && !e.W && e.P > 0 {
@@ -112,6 +129,9 @@ func ApplyRemote(items []Remote) int {
 		if old == nil && !it.Played && !next && !it.Watched && it.Bits == "" {
 			continue // only in the Library: nothing for history
 		}
+		if old == nil && it.Type == "series" && it.Bits == "" && key == "" {
+			continue // marked as watched, with no episodes: a title with none would hide its history under another id
+		}
 		if old == nil && it.Bits == "" && !row && key != "" && hist.deleted(it.ID+" "+key, it.At) {
 			continue // all it has is an episode deleted here
 		}
@@ -120,11 +140,18 @@ func ApplyRemote(items []Remote) int {
 			m.Source, m.Base = it.Source, it.Base // a guess: keep the one from here
 		}
 		sh := hist.show(it.ID, m)
-		sh.addBits(it.Bits, it.At)
+		sh.addBits(it.Bits, it.At, it.Item)
+		if it.Type == "other" && it.VideoID == "" && it.LastWatched > 0 && same { // a library deleted there
+			for i := range hist.data.Recent {
+				if hist.data.Recent[i].ShowID == it.ID {
+					hist.data.Recent[i].Off = true
+				}
+			}
+		}
 		if key != "" && !hist.deleted(it.ID+" "+key, it.At) {
 			e := sh.Eps[key]
 			if e == nil {
-				e = &epState{}
+				e = &epState{N: it.Part}
 				sh.Eps[key] = e
 			}
 			e.W = e.W || it.Watched // the account never unticks here: it may just not know
@@ -138,14 +165,24 @@ func ApplyRemote(items []Remote) int {
 					it.Pos, it.Dur = it.OldPos, it.OldDur
 				}
 				e.P, e.D = it.Pos, max(it.Dur, e.D)
-				e.T = it.At
+				if e.T = it.At; it.Start {
+					e.next = e.T
+				}
 			}
 			if it.VideoID != "" {
 				hist.byVideo[it.VideoID] = epRef{showID: it.ID, key: key}
 			}
-			if (it.Played || next) && (it.LastWatched > 0 || row) {
-				hist.insertRecent(recentEntry{ShowID: it.ID, Season: it.Season, Episode: it.Episode,
-					VideoID: it.VideoID, At: cmp.Or(it.LastWatched, it.At)})
+			if i := slices.IndexFunc(hist.data.Recent, func(r recentEntry) bool { return r.ShowID == it.ID }); same && it.Idle && i >= 0 {
+				hist.data.Recent[i].Off = true
+			}
+			// Taken out of the Library: one with a place here goes on from it.
+			left := it.Left && !slices.ContainsFunc(hist.data.Recent, func(r recentEntry) bool { return r.ShowID == it.ID && !r.Left && !r.Off })
+			// Finished there, with nothing to go on with, or moved on to this one.
+			// A show only ticked there gets no row for it.
+			first := same && (it.Start || it.Type == "series" && it.Watched)
+			if (it.Played || next || first && !it.Start && hist.showInRecent(it.ID)) && (it.LastWatched > 0 || row) {
+				hist.placeRecent(recentEntry{ShowID: it.ID, Season: it.Season, Episode: it.Episode,
+					VideoID: it.VideoID, At: cmp.Or(it.LastWatched, it.At), Off: it.Idle, Left: left}, first)
 			}
 		}
 		if row && key == "" {
@@ -220,6 +257,7 @@ func SaveSynced() error {
 	hist.mu.Lock()
 	hist.load()
 	if !hist.data.Synced {
+		hist.claim(curOwner(), time.Now().Unix()) // before it reads as synced already
 		hist.data.Synced = true
 		hist.touch()
 	}
@@ -242,10 +280,19 @@ func Stamps() (history, favs int64) {
 	return history, LoadFavs().Stamp
 }
 
+// NeverSynced reports whether no sync has gone into history yet.
+func NeverSynced() bool {
+	h, _ := Stamps()
+	return h == noFile
+}
+
 // Stamp saves history and favourites as holding all up to sync n.
 func Stamp(n int64) error {
 	hist.mu.Lock()
 	hist.load()
+	if n > 0 {
+		hist.claim(curOwner(), time.Now().Unix())
+	}
 	if hist.data.Stamp != n {
 		hist.data.Stamp = n
 		hist.touch()
@@ -284,20 +331,31 @@ func Has(id string) bool {
 
 // insertRecent puts a row in time order, unless the list has a newer one for
 // that episode. Callers hold the lock.
-func (h *historyStore) insertRecent(r recentEntry) {
+func (h *historyStore) insertRecent(r recentEntry) { h.placeRecent(r, false) }
+
+// placeRecent is insertRecent. With first the row goes before the show's others
+// too: ticks move the account on to an episode without a time of their own.
+func (h *historyStore) placeRecent(r recentEntry, first bool) {
+	if first {
+		i := slices.IndexFunc(h.data.Recent, func(x recentEntry) bool { return x.ShowID == r.ShowID })
+		if first = i >= 0 && h.data.Recent[i].At >= r.At; first {
+			r.At = h.data.Recent[i].At
+		}
+	}
 	for i, x := range h.data.Recent {
 		if x.ShowID == r.ShowID && x.Season == r.Season && x.Episode == r.Episode {
-			if x.At >= r.At {
+			if x.At >= r.At && !first {
+				h.data.Recent[i].Left = x.Left && r.Left // back in the Library, or in it as another item
 				return
 			}
 			h.data.Recent = append(h.data.Recent[:i], h.data.Recent[i+1:]...)
 			// The title and next episode were only known here.
-			x.At, x.VideoID, x.Ticked = r.At, cmp.Or(r.VideoID, x.VideoID), false
+			x.At, x.VideoID, x.Ticked, x.Off, x.Left = r.At, cmp.Or(r.VideoID, x.VideoID), false, r.Off, r.Left
 			r = x
 			break
 		}
 	}
-	i := sort.Search(len(h.data.Recent), func(i int) bool { return h.data.Recent[i].At < r.At })
+	i := sort.Search(len(h.data.Recent), func(i int) bool { return h.data.Recent[i].At < r.At || first && h.data.Recent[i].At == r.At })
 	h.data.Recent = append(h.data.Recent, recentEntry{})
 	copy(h.data.Recent[i+1:], h.data.Recent[i:])
 	h.data.Recent[i] = r
@@ -329,35 +387,38 @@ func bitsKey(f string) string {
 	return k
 }
 
-// addBits keeps an account item's field to read later, one per item.
-func (sh *showState) addBits(f string, at int64) {
+// addBits keeps an account item's field to read later, one per item. item is
+// the account's id where the field's own isn't it.
+func (sh *showState) addBits(f string, at int64, item string) {
+	key := cmp.Or(item, bitsKey(f))
 	switch {
 	case f == "":
-	case sh.RemoteBits == "" || bitsKey(sh.RemoteBits) == bitsKey(f):
-		sh.RemoteBits, sh.RemoteAt = f, at
+	case sh.RemoteBits == "" || cmp.Or(sh.RemoteKey, bitsKey(sh.RemoteBits)) == key:
+		sh.RemoteBits, sh.RemoteAt, sh.RemoteKey = f, at, item
 	default:
-		i := slices.IndexFunc(sh.More, func(m remoteField) bool { return bitsKey(m.F) == bitsKey(f) })
+		i := slices.IndexFunc(sh.More, func(m remoteField) bool { return cmp.Or(m.K, bitsKey(m.F)) == key })
 		if i < 0 {
 			sh.More = append(sh.More, remoteField{})
 			i = len(sh.More) - 1
 		}
-		sh.More[i] = remoteField{f, at}
+		sh.More[i] = remoteField{f, at, item}
 	}
 }
 
 // dropBits forgets a field from f's item not read yet: it was unticked since.
-func (sh *showState) dropBits(f string) bool {
+func (sh *showState) dropBits(f, item string) bool {
 	if sh == nil || f == "" {
 		return false
 	}
+	key := cmp.Or(item, bitsKey(f))
 	n := len(sh.More)
-	sh.More = slices.DeleteFunc(sh.More, func(m remoteField) bool { return bitsKey(m.F) == bitsKey(f) })
-	if sh.RemoteBits == "" || bitsKey(sh.RemoteBits) != bitsKey(f) {
+	sh.More = slices.DeleteFunc(sh.More, func(m remoteField) bool { return cmp.Or(m.K, bitsKey(m.F)) == key })
+	if sh.RemoteBits == "" || cmp.Or(sh.RemoteKey, bitsKey(sh.RemoteBits)) != key {
 		return len(sh.More) < n
 	}
-	sh.RemoteBits, sh.RemoteAt = "", 0
+	sh.RemoteBits, sh.RemoteAt, sh.RemoteKey = "", 0, ""
 	if len(sh.More) > 0 {
-		sh.RemoteBits, sh.RemoteAt, sh.More = sh.More[0].F, sh.More[0].At, sh.More[1:]
+		sh.RemoteBits, sh.RemoteAt, sh.RemoteKey, sh.More = sh.More[0].F, sh.More[0].At, sh.More[0].K, sh.More[1:]
 	}
 	return true
 }
@@ -376,9 +437,9 @@ func ApplyRemoteBits(id, field string, watched map[[2]int]bool) {
 	var at int64
 	switch i := slices.IndexFunc(sh.More, func(m remoteField) bool { return m.F == field }); {
 	case sh.RemoteBits == field:
-		at, sh.RemoteBits, sh.RemoteAt = sh.RemoteAt, "", 0
+		at, sh.RemoteBits, sh.RemoteAt, sh.RemoteKey = sh.RemoteAt, "", 0, ""
 		if len(sh.More) > 0 {
-			sh.RemoteBits, sh.RemoteAt, sh.More = sh.More[0].F, sh.More[0].At, sh.More[1:]
+			sh.RemoteBits, sh.RemoteAt, sh.RemoteKey, sh.More = sh.More[0].F, sh.More[0].At, sh.More[0].K, sh.More[1:]
 		}
 	case i >= 0:
 		at = sh.More[i].At // first: Delete clears it
@@ -414,6 +475,29 @@ func ApplyRemoteBits(id, field string, watched map[[2]int]bool) {
 	hist.touch()
 }
 
+// NoteNext records what follows the episode a show was last left at on the
+// account, which doesn't say, now that its episode list is known.
+func NoteNext(id string, videos []stremio.Video) {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	hist.load()
+	id = hist.alias(id)
+	i := slices.IndexFunc(hist.data.Recent, func(r recentEntry) bool { return r.ShowID == id })
+	sh := hist.data.Shows[id]
+	if i < 0 || sh == nil || sh.Type != "series" {
+		return
+	}
+	r := &hist.data.Recent[i]
+	if st := sh.Eps[epKey(r.Season, r.Episode)]; st == nil || !st.W || r.Total > 0 || r.NextVideoID != "" {
+		return // Total is only set by playing or ticking it here, and what follows with it
+	}
+	if n, ok := sh.unwatchedAfter(r.Season, r.Episode, videos); ok {
+		r.NextVideoID, r.NextSeason, r.NextEpisode = n.ID, n.Season, n.Episode
+		r.NextTitle, r.NextRelease = n.Title, n.Released
+		hist.touch()
+	}
+}
+
 // Local is a title as this device has it, for the first upload.
 type Local struct {
 	ID, Name, Type, Source, Base string
@@ -431,10 +515,13 @@ type Local struct {
 	Out                          int64            // when it was first changed signed out of Acc, 0 if it wasn't
 	Unsent                       map[[2]int]int64 // of that, what hasn't gone up, and when it changed. A film is 0:0
 	Listed                       bool             // by LocalTitles
+	Part                         bool             // some of it is still to be numbered by Whole
+	Own                          bool             // all of it is numbered as its kitsu entry: see Whole
+	ByHand                       bool             // the last thing done was a tick or untick, not playing it
 }
 
 // LocalTitles lists the movies and series in history, and whole-title
-// favourites, newest first.
+// favourites of any type, newest first.
 func LocalTitles() []Local {
 	favs := map[string]Favourite{}
 	for _, f := range LoadFavs().Items {
@@ -451,10 +538,11 @@ func LocalTitles() []Local {
 			continue
 		}
 		l := Local{ID: id, Name: sh.Name, Type: sh.Type, Source: sh.Source, Base: sh.Base,
-			At: sh.latest(), LastWatched: past(sh.SeenAt), Acc: sh.Acc, Synced: sh.Acc != "", Out: sh.Out, Listed: true}
+			At: sh.latest(), LastWatched: past(sh.SeenAt), Acc: sh.Acc, Synced: sh.Acc != "", Out: sh.Out, Listed: true, Own: hist.ownNumbers(id)}
 		var cur *epState
 		for k, e := range sh.Eps {
 			s, ep := parseEpKey(k)
+			l.Part = l.Part || e.N
 			if e.O && sh.Out > 0 {
 				if l.Unsent == nil {
 					l.Unsent = map[[2]int]int64{}
@@ -479,6 +567,7 @@ func LocalTitles() []Local {
 		if cur != nil && !cur.W {
 			l.Pos, l.Dur = cur.P, cur.D
 		}
+		l.ByHand = cur != nil && cur.K == 0 && (cur.P == 0 || cur.W && cur.P == cur.D)
 		// Watched but part way through is being watched again.
 		l.Done = cur != nil && cur.W && (cur.P == 0 || IsWatchedAt(cur.P, cur.D))
 		f, fav := favs[id]
@@ -491,7 +580,7 @@ func LocalTitles() []Local {
 	hist.mu.Unlock()
 
 	for id, f := range favs {
-		if f.Type == "movie" || f.Type == "series" {
+		if f.Type != "" {
 			out = append(out, Local{ID: id, Name: f.Name, Type: f.Type, Source: f.Source, Base: f.Base, Fav: true, Acc: f.Acc, Listed: true})
 		}
 	}
@@ -593,6 +682,14 @@ func LocalID(tt, video string) string {
 	return hist.localID(tt, video)
 }
 
+// KeptAs is the title here that has id's history, or id itself.
+func KeptAs(id string) string {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	hist.load()
+	return hist.alias(id)
+}
+
 // NoteOrder records that title id, an addon's own, has episodes of several
 // shows, such as a watch order: it isn't any one of them. In history it is
 // marked by having itself in Also.
@@ -610,6 +707,17 @@ func NoteOrder(id string) {
 	}
 }
 
+// NoteSame records that title id, an addon's own such as "tmdb:1399", is the
+// imdb show tt. With history under tt only, that is id's too.
+func NoteSame(id, tt string) {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	if hist.same == nil {
+		hist.same = map[string]string{}
+	}
+	hist.same[id] = tt
+}
+
 // IsOrder reports a title NoteOrder was told of.
 func IsOrder(id string) bool {
 	hist.mu.Lock()
@@ -624,10 +732,15 @@ func (h *historyStore) isOrder(id string) bool {
 	return h.orders[id] || sh != nil && slices.Contains(sh.Also, id)
 }
 
-// alias is the anime kept here for an imdb id it plays under, or id.
-// Callers hold the lock.
+// alias is the anime kept here for an imdb id it plays under, the imdb show
+// kept here for an addon's id of it, or id. Callers hold the lock.
 func (h *historyStore) alias(id string) string {
 	if !strings.HasPrefix(id, "tt") {
+		if tt := h.same[id]; tt != "" && h.data.Shows[id] == nil && !AnimeApart.Load() {
+			if to := h.alias(tt); h.data.Shows[to] != nil {
+				return to
+			}
+		}
 		return id
 	}
 	to := h.localID(id, "")
@@ -714,6 +827,199 @@ func Adopt(id, video string) {
 	}
 }
 
+// take adds e as episode k, to what the title has of it already.
+func (sh *showState) take(k string, e *epState) {
+	if cur := sh.Eps[k]; cur != nil {
+		var k int64 // the later tick
+		for _, x := range []*epState{cur, e} {
+			if x.W {
+				k = max(k, x.tickedAt())
+			}
+		}
+		w, o := cur.W || e.W, cur.O || e.O
+		old := e
+		if cur.T >= e.T {
+			e = cur
+		} else {
+			old = cur
+		}
+		if e.next > 0 && e.next == e.T && e.P == 0 && old.P > 0 && !w {
+			e = old // nothing says the place is old
+		}
+		e.O = o
+		if e.W, e.K = w, k; k == e.T {
+			e.K = 0
+		}
+	}
+	sh.Eps[k] = e
+}
+
+// PartIDs lists the titles with episodes still to be numbered by Whole.
+func PartIDs() (ids []string) {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	hist.load()
+	for id, sh := range hist.data.Shows {
+		for _, e := range sh.Eps {
+			if e.N {
+				ids = append(ids, id)
+				break
+			}
+		}
+	}
+	return ids
+}
+
+// ownNumbers reports a kitsu title watched by its own episode list, not as part
+// of its imdb show. Callers hold the lock.
+func (h *historyStore) ownNumbers(id string) bool {
+	sh := h.data.Shows[id]
+	if sh == nil || stremio.KitsuIDOf(id) == "" || slices.ContainsFunc(sh.Also, func(a string) bool { return strings.HasPrefix(a, "tt") }) {
+		return false
+	}
+	for v, ref := range h.byVideo {
+		if ref.showID == id && imdbOf(v) != "" {
+			return false
+		}
+	}
+	for k := range sh.Eps {
+		if s, _ := parseEpKey(k); s != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// Whole numbers what was watched of an anime by a kitsu entry's own list as its
+// whole show does, now that videos, all of it, has loaded: that failed before,
+// or the show has only since got more than the entry. Left as they were, they
+// would stand for the first season's episodes, or not show at all. The show's
+// other entries here join it. It returns the title id is part of now.
+func Whole(id string, videos []stremio.Video) string {
+	if len(videos) == 0 || videos[0].Part {
+		return id
+	}
+	ks := []string{stremio.KitsuIDOf(id)}
+	for _, v := range videos {
+		if !slices.Contains(ks, v.KitsuID) {
+			ks = append(ks, v.KitsuID)
+		}
+	}
+	type join struct{ from, to string }
+	var joined []join
+	hist.mu.Lock()
+	hist.load()
+	for i, k := range ks {
+		at := slices.IndexFunc(videos, func(v stremio.Video) bool { return v.KitsuID == k && v.KitsuEpisode > 0 })
+		part := "kitsu:" + k
+		// A special stays a title of its own.
+		if k == "" || hist.data.Shows[part] == nil || i > 0 && (at < 0 || videos[at].Season == 0 || AnimeApart.Load()) {
+			continue
+		}
+		tt, home := "", part // "" for one that has no imdb show
+		if at >= 0 {
+			tt = imdbOf(videos[at].ID)
+		}
+		if tt != "" {
+			home = hist.localID(tt, "")
+		}
+		hist.whole(part, k, tt, videos)
+		if home != part && home != tt && hist.data.Shows[home] != nil {
+			hist.merge(home, part)
+			hist.touch()
+			joined = append(joined, join{part, home})
+			if part == id {
+				id = home
+			}
+		}
+	}
+	if ks[0] != "" && hist.data.Shows[id] == nil && slices.ContainsFunc(videos, func(v stremio.Video) bool { return v.KitsuID == ks[0] && v.Season > 0 }) {
+		for home, sh := range hist.data.Shows { // joined before
+			if home != id && slices.Contains(sh.Also, id) && !hist.isOrder(home) {
+				id = home
+				break
+			}
+		}
+	}
+	hist.mu.Unlock()
+	for _, j := range joined {
+		renameFav(j.from, j.to)
+	}
+	return id
+}
+
+// whole is Whole for title id, kitsu entry k of the show tt. Callers hold the
+// lock.
+func (h *historyStore) whole(id, k, tt string, videos []stremio.Video) {
+	sh := h.data.Shows[id]
+	own := tt != "" && h.ownNumbers(id)
+	if tt != "" && !slices.Contains(sh.Also, tt) {
+		sh.Also = append(sh.Also, tt)
+		h.touch()
+	}
+	part := map[string]*epState{}
+	for key, e := range sh.Eps {
+		if e.N || own {
+			part[key], e.N = e, false
+			delete(sh.Eps, key)
+		}
+	}
+	if len(part) == 0 {
+		return
+	}
+	defer h.touch()
+	mine := func(video string) bool { return video == id || strings.HasPrefix(video, id+":") }
+	to := map[string]stremio.Video{}
+	for _, v := range videos {
+		if v.KitsuID == k && v.KitsuEpisode > 0 {
+			to[epKey(1, v.KitsuEpisode)] = v
+		}
+	}
+	at := func(key string) string {
+		if v, ok := to[key]; ok && part[key] != nil {
+			return epKey(v.Season, v.Episode)
+		}
+		return key
+	}
+	for key, e := range part {
+		sh.take(at(key), e)
+	}
+	for video, ref := range h.byVideo {
+		if ref.showID == id && mine(video) {
+			h.byVideo[video] = epRef{showID: id, key: at(ref.key)}
+		}
+	}
+	rows := map[string]bool{}
+	h.data.Recent = slices.DeleteFunc(h.data.Recent, func(r recentEntry) bool {
+		if r.ShowID != id {
+			return false
+		}
+		key := epKey(r.Season, r.Episode)
+		if mine(r.VideoID) {
+			key = at(key)
+		}
+		twice := rows[key] // the newer row came first
+		rows[key] = true
+		return twice
+	})
+	for i := range h.data.Recent {
+		r := &h.data.Recent[i]
+		v, ok := to[epKey(r.Season, r.Episode)]
+		if r.ShowID != id || !ok || part[epKey(r.Season, r.Episode)] == nil || !mine(r.VideoID) {
+			continue
+		}
+		r.Season, r.Episode, r.VideoID, r.Total = v.Season, v.Episode, v.ID, 0
+		for _, x := range videos {
+			if x.Season == v.Season {
+				r.Total++
+			}
+		}
+		n, _ := sh.unwatchedAfter(v.Season, v.Episode, videos)
+		r.NextVideoID, r.NextSeason, r.NextEpisode, r.NextTitle, r.NextRelease = n.ID, n.Season, n.Episode, n.Title, n.Released
+		h.byVideo[v.ID] = epRef{showID: id, key: epKey(v.Season, v.Episode)}
+	}
+}
+
 // fold merges a title pulled under the imdb id of video into id, the anime
 // it plays as here, so it isn't listed twice. It reports the id folded.
 // Callers hold the lock.
@@ -723,6 +1029,13 @@ func (h *historyStore) fold(id, video string) string {
 	if tt == "" || tt == id || old == nil || AnimeApart.Load() || h.isOrder(id) {
 		return ""
 	}
+	h.merge(id, tt)
+	return tt
+}
+
+// merge moves all of the title from into id. Callers hold the lock.
+func (h *historyStore) merge(id, from string) {
+	old := h.data.Shows[from]
 	isNew := h.data.Shows[id] == nil
 	sh := h.show(id, stremio.Meta{})
 	sh.Name = cmp.Or(sh.Name, old.Name)
@@ -739,61 +1052,54 @@ func (h *historyStore) fold(id, video string) string {
 		sh.Acc, sh.Out = mixed, 0
 	}
 	for k, e := range old.Eps {
-		cur := sh.Eps[k]
-		if cur != nil {
-			var k int64 // the later tick
-			for _, x := range []*epState{cur, e} {
-				if x.W {
-					k = max(k, x.tickedAt())
-				}
-			}
-			w, o := cur.W || e.W, cur.O || e.O
-			if cur.T >= e.T {
-				e = cur
-			}
-			e.O = o
-			if e.W, e.K = w, k; k == e.T {
-				e.K = 0
-			}
-		}
-		sh.Eps[k] = e
+		sh.take(k, e)
 	}
-	sh.addBits(old.RemoteBits, old.RemoteAt)
+	sh.addBits(old.RemoteBits, old.RemoteAt, old.RemoteKey)
 	for _, m := range old.More {
-		sh.addBits(m.F, m.At)
+		sh.addBits(m.F, m.At, m.K)
 	}
 	sh.SeenAt = max(sh.SeenAt, old.SeenAt)
-	for _, a := range append(old.Also, tt) {
+	for _, a := range append(old.Also, from) {
 		if a != id && !slices.Contains(sh.Also, a) {
 			sh.Also = append(sh.Also, a)
 		}
 	}
-	delete(h.data.Shows, tt)
-	for k, at := range h.data.Gone {
-		if rest, ok := strings.CutPrefix(k, tt+" "); ok {
-			h.data.Gone[id+" "+rest] = max(h.data.Gone[id+" "+rest], at)
-			delete(h.data.Gone, k)
+	delete(h.data.Shows, from)
+	move := func(gone map[string]int64) {
+		for k, at := range gone {
+			if rest, ok := strings.CutPrefix(k, from+" "); ok {
+				gone[id+" "+rest] = max(gone[id+" "+rest], at)
+				delete(gone, k)
+			}
 		}
 	}
+	move(h.data.Gone)
+	for _, d := range h.data.By {
+		move(d.Gone)
+	}
 	for v, ref := range h.byVideo {
-		if ref.showID == tt {
+		if ref.showID == from {
 			h.byVideo[v] = epRef{showID: id, key: ref.key}
 		}
 	}
 	rows := map[string]bool{}
+	in := map[string]bool{} // still in the Library as one of the two
 	h.data.Recent = slices.DeleteFunc(h.data.Recent, func(r recentEntry) bool {
-		if r.ShowID != tt && r.ShowID != id {
+		if r.ShowID != from && r.ShowID != id {
 			return false
 		}
 		k := epKey(r.Season, r.Episode)
 		twice := rows[k] // the newer row came first
 		rows[k] = true
+		in[k] = in[k] || !r.Left
 		return twice
 	})
 	for i, r := range h.data.Recent {
-		if r.ShowID == tt {
+		if r.ShowID == from {
 			h.data.Recent[i].ShowID = id
 		}
+		if r.ShowID == from || r.ShowID == id {
+			h.data.Recent[i].Left = !in[epKey(r.Season, r.Episode)]
+		}
 	}
-	return tt
 }

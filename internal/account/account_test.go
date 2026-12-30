@@ -815,7 +815,7 @@ func TestRetriesGiveUp(t *testing.T) {
 	f.fail(2)
 	Progress(show(), 600, 1500, true)
 	Mark(show(), []string{"tt1:1:1"}, true)
-	for _, d := range retryIn {
+	for _, d := range append(retryIn, retryIn[2]) { // the stop starts one later
 		Flush(2 * time.Second)
 		advance(d)
 	}
@@ -827,7 +827,7 @@ func TestRetriesGiveUp(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if want := 2 * (len(retryIn) + 1); len(f.calls) != want {
+	if want := len(retryIn) + 3; len(f.calls) != want { // together once both wait
 		t.Errorf("%d calls, want %d", len(f.calls), want)
 	}
 }

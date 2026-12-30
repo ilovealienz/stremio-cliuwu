@@ -458,6 +458,10 @@ type Video struct {
 
 	KitsuID      string `json:"kitsu_id"`
 	KitsuEpisode int    `json:"kitsuEpisode"`
+
+	// Set when only this part of an anime loaded, so Season and Episode are
+	// the part's own and not the whole show's.
+	Part bool `json:"-"`
 }
 
 // fill copies whichever spelling the addon used into the canonical fields.
@@ -491,6 +495,18 @@ type SeriesMeta struct {
 	Year   string  `json:"releaseInfo"`
 	ImdbID string  `json:"imdb_id"`
 	Videos []Video `json:"videos"`
+}
+
+// Kitsu finds a "kitsu:<id>:<episode>" among the episodes of the whole show.
+func (sm SeriesMeta) Kitsu(video string) (Video, bool) {
+	if strings.HasPrefix(video, "kitsu:") {
+		for _, v := range sm.Videos {
+			if v.KitsuEpisode > 0 && v.StreamID() == video {
+				return v, true
+			}
+		}
+	}
+	return Video{}, false
 }
 
 // SeasonOf finds which season a kitsu entry became once the series was

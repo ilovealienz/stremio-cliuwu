@@ -145,6 +145,10 @@ type confirmScreen struct {
 
 	// defaultNo flips the default from yes, so enter picks "no" instead.
 	defaultNo bool
+
+	// asked is when a question that comes by itself came up, or a key was last
+	// pressed too soon after: what is being typed then doesn't say yes to it.
+	asked time.Time
 }
 
 // newDestructive defaults to "no", so enter on a confirm that deletes
@@ -213,6 +217,10 @@ func (s *confirmScreen) prompt() string {
 
 func (s *confirmScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	if k, ok := msg.(tea.KeyMsg); ok {
+		if !s.asked.IsZero() && time.Since(s.asked) < freshPress && (k.String() == "enter" || strings.EqualFold(k.String(), "y")) {
+			s.asked = time.Now()
+			return s, nil
+		}
 		switch k.String() {
 		case "y", "Y":
 			return s, tea.Sequence(pop(), s.onYes())

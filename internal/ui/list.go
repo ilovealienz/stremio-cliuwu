@@ -283,9 +283,12 @@ func (l *listModel) Update(msg tea.Msg) (bool, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		l.ti, cmd = l.ti.Update(msg)
-		l.query = l.ti.Value()
-		l.reindex()
-		l.clampCursor()
+		if q := l.ti.Value(); q != l.query {
+			l.query = q
+			l.cursor = 0 // the first match
+			l.reindex()
+			l.clampCursor()
+		}
 		return true, cmd
 	}
 

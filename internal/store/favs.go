@@ -2,6 +2,7 @@ package store
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -102,7 +103,11 @@ func renameFav(from, to string) {
 	if slices.ContainsFunc(fl.Items, func(f Favourite) bool { return f.ID == to && f.Season == 0 }) {
 		fl.Items = slices.Delete(fl.Items, i, i+1)
 	} else {
-		fl.Items[i].ID, fl.Items[i].Source = to, "anime"
+		fl.Items[i].ID = to
+		switch kind, _, _ := strings.Cut(to, ":"); kind {
+		case "kitsu", "mal", "anilist", "anidb":
+			fl.Items[i].Source = "anime"
+		}
 	}
 	saveFavs(fl)
 }

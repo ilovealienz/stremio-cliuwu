@@ -528,10 +528,17 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 			}
 			fu := Resource(base, fmt.Sprintf("/meta/series/%s.json", url.PathEscape(id)))
 			err := GetJSON(fu, &full)
+			if err != nil || len(full.Meta.Videos) == 0 {
+				for i := range resp.Meta.Videos {
+					resp.Meta.Videos[i].Part = true
+				}
+			}
 			if unreachable(err) {
 				return resp.Meta // not kept: the whole show may answer next time
 			}
-			if err == nil && len(full.Meta.Videos) > len(resp.Meta.Videos) {
+			// Some lists come with no episode ids, so nothing could be told apart.
+			noIDs := slices.ContainsFunc(full.Meta.Videos, func(v Video) bool { return v.ID == "" })
+			if err == nil && !noIDs && len(full.Meta.Videos) > len(resp.Meta.Videos) {
 				for i, v := range full.Meta.Videos {
 					full.Meta.Videos[i] = v.fill()
 				}
@@ -542,7 +549,7 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 				// unrelated shorts in one list. Kitsu already keeps them as
 				// separate titles, which is the more useful shape, so those
 				// keep their own episodes and don't merge.
-				if n, ok := full.Meta.SeasonOf(KitsuIDOf(m.ID)); ok && n > 0 {
+				if n, ok := full.Meta.SeasonOf(cmp.Or(KitsuIDOf(m.ID), KitsuIDOf(resp.Meta.ID))); ok && n > 0 {
 					cacheSeries.Set(m.ID, full.Meta)
 					return full.Meta
 				}
@@ -556,6 +563,37 @@ func GetSeriesMeta(addons []Addon, m Meta) SeriesMeta {
 	// Not cached: an empty result is as likely a failed fetch as a show with
 	// no episodes.
 	return SeriesMeta{}
+}
+
+// KitsuShow is the show under an imdb id as the kitsu addon lists it, with
+// each episode's kitsu number. ok is false when no addon has those; a list that
+// didn't load is empty.
+func KitsuShow(addons []Addon, id string) (videos []Video, ok bool) {
+	for _, a := range addons {
+		base := addonBase(a)
+		if a.Err != nil || base == "" || !a.SupportsResource("meta", "series", "kitsu:1") {
+			continue
+		}
+		key := base + " " + id // apart from cinemeta's
+		sm, had := cacheSeries.Get(key)
+		if !had {
+			var resp struct {
+				Meta SeriesMeta `json:"meta"`
+			}
+			if err := GetJSON(Resource(base, fmt.Sprintf("/meta/series/%s.json", url.PathEscape(id))), &resp); unreachable(err) {
+				return nil, true
+			}
+			sm = resp.Meta
+			for i, v := range sm.Videos {
+				sm.Videos[i] = v.fill()
+			}
+			cacheSeries.Set(key, sm)
+		}
+		if slices.ContainsFunc(sm.Videos, func(v Video) bool { return v.KitsuID != "" }) && !slices.ContainsFunc(sm.Videos, func(v Video) bool { return v.ID == "" }) {
+			return sm.Videos, true
+		}
+	}
+	return nil, false
 }
 
 type omdbEp struct {

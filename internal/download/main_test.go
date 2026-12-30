@@ -16,6 +16,8 @@ func TestMain(m *testing.M) {
 	for _, v := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "APPDATA"} {
 		os.Setenv(v, dir)
 	}
+	retryIn = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, 50 * time.Millisecond}
+	retryPoll = 5 * time.Millisecond
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)

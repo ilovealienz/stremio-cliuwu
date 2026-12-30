@@ -209,7 +209,8 @@ type Player struct {
 
 	wmu sync.Mutex // serialises writes to conn
 
-	playMu sync.Mutex // one play or stop at a time, so two can't each start an mpv
+	playMu sync.Mutex   // one play or stop at a time, so two can't each start an mpv
+	plays  atomic.Int32 // plays under way, mpv perhaps still starting
 
 	recMu sync.Mutex   // one save at a time, so a late one can't follow the last
 	over  *PlayRequest // the request whose last position is saved
@@ -280,6 +281,9 @@ func (p *Player) State() State {
 	defer p.mu.Unlock()
 	return p.state
 }
+
+// Open reports whether mpv is open or on its way.
+func (p *Player) Open() bool { return p.plays.Load() > 0 || p.State().Alive }
 
 // Queue holds a stream to play when the current one ends. Queueing again
 // replaces what was there — you're changing your mind about what's next, not
@@ -1247,6 +1251,8 @@ func (p *Player) Play(req PlayRequest) tea.Cmd {
 }
 
 func (p *Player) play(req PlayRequest) tea.Msg {
+	p.plays.Add(1)
+	defer p.plays.Add(-1)
 	p.playMu.Lock()
 	defer p.playMu.Unlock()
 

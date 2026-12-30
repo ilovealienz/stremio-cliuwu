@@ -3,9 +3,11 @@ package account
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +77,9 @@ func (s Session) Tag() string {
 
 // Mine reports whether a title here may go to the signed-in account: it
 // came from it, or was watched while signed out.
-func Mine(l store.Local) bool { return l.Acc == "" || l.Acc == Current().Tag() }
+func Mine(l store.Local) bool { return Current().mine(l) }
+
+func (s Session) mine(l store.Local) bool { return l.Acc == "" || l.Acc == s.Tag() }
 
 // Current is the signed-in session, zero when signed out.
 func Current() Session {
@@ -143,6 +147,10 @@ func saveSession(s Session) error {
 // key or file. swapMu is taken first.
 var swapMu sync.RWMutex
 
+// signs counts sign-ins and sign-outs: the same key can be back, with what was
+// known of the account forgotten since. Guarded by swapMu.
+var signs int
+
 // holdKey reports whether key is still the one signed in. If so, it stays so
 // until swapMu.RUnlock.
 func holdKey(key string) bool {
@@ -178,6 +186,7 @@ func SignIn(s Session) error {
 		dropMarks() // made with another account
 	}
 	cur.Store(&s)
+	signs++
 	forgetSeen(!was.sameAccount(s))
 	clearImdbs()
 	if other {
@@ -197,10 +206,19 @@ func (s Session) sameAccount(o Session) bool {
 	return s.ID != "" && cmp.Or(s.Parent, s.ID) == cmp.Or(o.Parent, o.ID)
 }
 
+// ErrUnsent is SignOut keeping everything as it is.
+var ErrUnsent = errors.New("couldn't sync, so nothing was removed and you're still signed in")
+
+// unsent reports a change not up yet, one being sent included. Callers hold mu.
+func unsent() bool {
+	return len(marks)+len(flying) > 0 || slices.ContainsFunc(plays, func(p *play) bool { return p.due || p.out })
+}
+
 // SignOut forgets the keys, going back to the main profile's files. A linked
 // key may be the browser's own session, so only a password sign-in is ended
 // on the server too, and a profile's key, which is made for this app. drop
-// removes what is here of the profile signed in.
+// removes what is here of the profile signed in, unless a change to it hasn't
+// gone up yet.
 func SignOut(drop bool) error {
 	Flush(2 * time.Second)
 	signMu.Lock()
@@ -210,6 +228,9 @@ func SignOut(drop bool) error {
 	mu.Lock()
 	defer mu.Unlock()
 	s := Current()
+	if drop && unsent() {
+		return ErrUnsent
+	}
 	if drop {
 		store.DropAccount(s.Tag(), Syncable)
 	}
@@ -218,6 +239,7 @@ func SignOut(drop bool) error {
 		return err
 	}
 	cur.Store(nil)
+	signs++
 	forgetSeen(true) // the main one's too: the next to sign in may be anyone
 	clearImdbs()
 	dropMarks()

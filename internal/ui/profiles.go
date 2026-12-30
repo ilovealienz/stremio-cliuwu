@@ -99,11 +99,15 @@ func (s *profilesScreen) rebuild() {
 	s.list.SetItems(items)
 }
 
-// blocked is why the profile can't change now, "" if it can.
-func (s *profilesScreen) blocked() string {
+const stopFirst = "stop what's playing first (X)"
+
+var mpvOpen = func() bool { return ctx.player != nil && ctx.player.Open() } // tests swap it
+
+// blocked is why the account or profile can't change now, "" if it can.
+func blocked() string {
 	switch {
-	case ctx.player != nil && ctx.player.State().Alive:
-		return "stop what's playing first (X)"
+	case mpvOpen():
+		return stopFirst
 	case syncing.Load() || writing.Load() > 0:
 		return "wait for the sync to finish"
 	}
@@ -117,7 +121,7 @@ func (s *profilesScreen) pick(p account.Profile) tea.Cmd {
 	case !s.fresh && p.ID == s.sess.ID && !account.Expired():
 		return pop()
 	}
-	if why := s.blocked(); why != "" {
+	if why := blocked(); why != "" {
 		return toastErr(why)
 	}
 	if !p.HasPIN {
@@ -157,7 +161,7 @@ func (s *profilesScreen) open(p account.Profile, pin string) tea.Cmd {
 // opened switches here, on the UI goroutine, so no key pressed for one
 // profile lands in the other.
 func (s *profilesScreen) opened(to account.Session) tea.Cmd {
-	why := s.blocked()
+	was, why := account.Current(), blocked()
 	if why == "" {
 		if err := account.SignIn(to); err != nil {
 			why = err.Error()
@@ -171,7 +175,7 @@ func (s *profilesScreen) opened(to account.Session) tea.Cmd {
 	if len(ctx.refs.Items) > 0 {
 		store.ForgetRemoved(ctx.refs) // since it was last open
 	}
-	m := signedInAsMsg{"watching as " + to.Label(), s.fresh || !store.Synced()}
+	m := signedInAsMsg{"watching as " + to.Label(), s.fresh && newHere(was, to) || askAgain(to)}
 	return func() tea.Msg { return m }
 }
 

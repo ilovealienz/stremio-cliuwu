@@ -302,18 +302,22 @@ func TestLocalIDLatestPart(t *testing.T) {
 }
 
 func TestFoldKeepsDeletes(t *testing.T) {
-	freshHist(t)
-	now := time.Now().Unix()
-	ApplyRemote([]Remote{{ID: "tt67", Name: "A", Type: "series", At: now - 10, LastWatched: now - 10,
-		VideoID: "tt67:1:2", Season: 1, Episode: 2, Known: true, Pos: 300, Dur: 1440, Played: true}})
-	hist.mu.Lock()
-	hist.gone("tt67 1:1", now)
-	hist.mu.Unlock()
-	AddHistory(HistoryEntry{ID: "kitsu:7", Type: "series", Name: "A", VideoID: "tt67:1:3", Season: 1, Episode: 3}, 100)
-	hist.mu.Lock()
-	defer hist.mu.Unlock()
-	if !hist.deleted("kitsu:7 1:1", now) || hist.data.Gone["tt67 1:1"] != 0 {
-		t.Errorf("gone = %v", hist.data.Gone)
+	defer SetOwner("")
+	for _, acc := range []string{"", "a"} {
+		SetOwner(acc)
+		freshHist(t)
+		now := time.Now().Unix()
+		ApplyRemote([]Remote{{ID: "tt67", Name: "A", Type: "series", At: now - 10, LastWatched: now - 10,
+			VideoID: "tt67:1:2", Season: 1, Episode: 2, Known: true, Pos: 300, Dur: 1440, Played: true}})
+		hist.mu.Lock()
+		hist.gone("tt67 1:1", now)
+		hist.mu.Unlock()
+		AddHistory(HistoryEntry{ID: "kitsu:7", Type: "series", Name: "A", VideoID: "tt67:1:3", Season: 1, Episode: 3}, 100)
+		hist.mu.Lock()
+		defer hist.mu.Unlock()
+		if !hist.deleted("kitsu:7 1:1", now) || hist.data.Gone["tt67 1:1"]+hist.data.By[acc].Gone["tt67 1:1"] != 0 {
+			t.Errorf("gone = %v", hist.data.Gone)
+		}
 	}
 }
 
@@ -465,7 +469,7 @@ func TestImdbOpenTakesInOldTwin(t *testing.T) {
 	if h := LoadHistory().Items; len(h) != 3 || h[0].Name != "A" {
 		t.Errorf("history = %+v, want one row per episode of A", h)
 	}
-	if fl := LoadFavs().Items; len(fl) == 0 || fl[len(fl)-1].ID != "kitsu:71" {
+	if fl := LoadFavs().Items; len(fl) == 0 || fl[len(fl)-1].ID != "kitsu:71" || fl[len(fl)-1].Source != "anime" {
 		t.Error("the favourite didn't follow")
 	}
 }
@@ -719,6 +723,52 @@ func TestApplyRemoteNext(t *testing.T) {
 	}
 }
 
+// A film finished last: home goes on with the show next up on Stremio, as its
+// list does, not with an older one that has a place.
+func TestNextFromStremioBeforeOlder(t *testing.T) {
+	freshHist(t)
+	now := time.Now().Unix()
+	ApplyRemote([]Remote{
+		{ID: "tt7401", Name: "Film", Type: "movie", Source: "movie", At: now, LastWatched: now, VideoID: "tt7401", Watched: true, Played: true},
+		{ID: "tt7402", Name: "Show", Type: "series", Source: "show", At: now - 60, LastWatched: now - 60,
+			VideoID: "tt7402:1:2", Season: 1, Episode: 2, Known: true, Played: true, Start: true},
+		{ID: "tt7403", Name: "Older", Type: "movie", Source: "movie", At: now - 120, LastWatched: now - 120, VideoID: "tt7403", Pos: 900, Dur: 6000, Played: true},
+	})
+	l := ContinueList(5)
+	if len(l) != 2 || l[0].Entry.ID != "tt7402" {
+		t.Fatalf("list: %+v", l)
+	}
+	if c := ContinueTarget(); c == nil || c.Entry.ID != "tt7402" {
+		t.Errorf("home offers %+v, want the show", c)
+	}
+}
+
+// Left part way here and finished on another device: home goes on from there.
+func TestNextAfterFinishedElsewhere(t *testing.T) {
+	now := time.Now().Unix()
+	for _, c := range []struct {
+		name string
+		seen int64 // when it was watched there
+		want string
+	}{
+		{"finished there since", now + 60, "tt7305:1:2"},
+		{"played here since", now - 60, "tt7305:1:1"},
+	} {
+		freshHist(t)
+		AddHistory(HistoryEntry{ID: "tt7305", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 1,
+			VideoID: "tt7305:1:1", NextVideoID: "tt7305:1:2", NextSeason: 1, NextEpisode: 2}, 100)
+		UpdatePosition("tt7305:1:1", 600, 1440)
+		ApplyRemote([]Remote{{ID: "tt7305", Name: "Show", Type: "series", Source: "show", At: now + 60, LastWatched: c.seen,
+			VideoID: "tt7305:1:2", Season: 1, Episode: 2, Known: true, Next: true, Start: true, Bits: "tt7305:1:1:1:eJxiAAQAAP//AAIAAg=="}})
+		if got := ContinueTarget(); got == nil || got.Entry.VideoID != c.want {
+			t.Errorf("%s: home offers %+v, want %s", c.name, got, c.want)
+		}
+		if p, _, _ := GetPosition("tt7305:1:1"); p != 600 {
+			t.Errorf("%s: place here is %v, want 600", c.name, p)
+		}
+	}
+}
+
 // Part watched here, and only next to watch there: the place stays.
 func TestNextThereKeepsPlaceHere(t *testing.T) {
 	freshHist(t)
@@ -856,5 +906,281 @@ func TestWholeSeasonTickedEndsOnItsLast(t *testing.T) {
 	hist.mu.Unlock()
 	if l := LocalTitles()[0]; l.Season != 10 || l.Episode != 1 {
 		t.Errorf("at S%dE%d, want S10E1", l.Season, l.Episode)
+	}
+}
+
+// Season 2 of an anime, watched as season 1 of its kitsu part while the whole
+// show didn't load, takes the show's numbers once it does.
+func TestWhole(t *testing.T) {
+	freshHist(t)
+	const id = "kitsu:52"
+	var vs []stremio.Video
+	for s, k := range []string{"51", "52"} {
+		for e := 1; e <= 3; e++ {
+			vs = append(vs, stremio.Video{ID: fmt.Sprintf("tt52:%d:%d", s+1, e), Season: s + 1, Episode: e, KitsuID: k, KitsuEpisode: e, Released: "2019-01-01T00:00:00.000Z"})
+		}
+	}
+	AddHistory(HistoryEntry{ID: id, Type: "series", VideoID: "tt52:1:3", Season: 1, Episode: 3}, 100)
+	SetWatchedByEpisode(HistoryEntry{ID: id, Type: "series", VideoID: id + ":1", Season: 1, Episode: 1, Part: true}, true)
+	AddHistory(HistoryEntry{ID: id, Type: "series", VideoID: id + ":2", Season: 1, Episode: 2, Part: true}, 100)
+	UpdatePosition(id+":2", 600, 1440)
+
+	if ids := PartIDs(); len(ids) != 1 || ids[0] != id {
+		t.Fatalf("parts = %v", ids)
+	}
+	Whole(id, []stremio.Video{{ID: id + ":1", Season: 1, Episode: 1, Part: true}})
+	if len(PartIDs()) != 1 {
+		t.Fatal("numbered by the part itself")
+	}
+	Whole(id, vs)
+	st := EpisodeStates(id)
+	if len(st) != 3 || !st[[2]int{2, 1}].Watched || st[[2]int{2, 2}].Position != 600 {
+		t.Errorf("episodes = %+v", st)
+	}
+	if _, ok := st[[2]int{1, 3}]; !ok {
+		t.Error("an episode numbered by the show moved")
+	}
+	c := ContinueTarget()
+	if c == nil || c.Entry.VideoID != "tt52:2:2" || c.Entry.Season != 2 || c.Entry.Episode != 2 {
+		t.Errorf("continues with %+v", c)
+	}
+	if p, _, _ := GetPosition("tt52:2:2"); p != 600 {
+		t.Errorf("by video = %v", p)
+	}
+	if len(PartIDs()) != 0 || !slices.Contains(Aliases(id), "tt52") {
+		t.Errorf("parts %v, aliases %v", PartIDs(), Aliases(id))
+	}
+}
+
+// Finished on another device, a film watched after it: home goes on with the
+// show, as it does there. One taken out of Continue Watching there isn't
+// offered.
+func TestHomeUnderAFinishedFilm(t *testing.T) {
+	for _, idle := range []bool{false, true} {
+		freshHist(t)
+		now := time.Now().Unix()
+		ApplyRemote([]Remote{
+			{ID: "tt7401", Name: "Show", Type: "series", Source: "show", At: now - 90, LastWatched: now - 90, VideoID: "tt7401:1:2",
+				Season: 1, Episode: 2, Known: true, Next: !idle, Start: !idle, Idle: idle, Played: idle},
+			{ID: "tt7402", Name: "Film", Type: "movie", Source: "movie", At: now - 60, LastWatched: now - 60, VideoID: "tt7402", Watched: true, Played: true},
+		})
+		c := ContinueTarget()
+		if idle && c != nil {
+			t.Errorf("home offers %+v, taken out there", c.Entry)
+		}
+		if !idle && (c == nil || c.Entry.VideoID != "tt7401:1:2") {
+			t.Errorf("home offers %+v, want the show", c)
+		}
+		if n := len(ContinueList(5)); idle != (n == 0) {
+			t.Errorf("taken out %v: the panel has %d", idle, n)
+		}
+		if n := len(LoadHistory().Items); n != 2 {
+			t.Errorf("%d rows in history, want 2", n)
+		}
+	}
+}
+
+// An anime watched by its kitsu entries' own lists joins its imdb show once
+// that has more than an entry does.
+func TestWholeJoinsOwnLists(t *testing.T) {
+	freshHist(t)
+	var vs []stremio.Video
+	add := func(k string, first, season, n int) {
+		for e := 1; e <= n; e++ {
+			vs = append(vs, stremio.Video{ID: fmt.Sprintf("tt53:%d:%d", season, e), Season: season, Episode: e, KitsuID: k, KitsuEpisode: first + e - 1, Released: "2019-01-01T00:00:00.000Z"})
+		}
+	}
+	add("53", 1, 1, 12) // one entry over two seasons
+	add("53", 13, 2, 13)
+	add("54", 1, 3, 3)
+	add("55", 1, 0, 1)
+	tick := func(id, video string, ep int) {
+		SetWatchedByEpisode(HistoryEntry{ID: id, Name: id, Type: "series", VideoID: video, Season: 1, Episode: ep}, true)
+	}
+	tick("kitsu:53", "kitsu:53:12", 12)
+	tick("kitsu:53", "kitsu:53:13", 13)
+	tick("kitsu:54", "kitsu:54:1", 1)
+	tick("kitsu:55", "kitsu:55", 1)
+	saveFavs(FavouriteList{Items: []Favourite{{ID: "kitsu:54", Name: "B", Type: "series"}}})
+	own := map[string]bool{}
+	for _, l := range LocalTitles() {
+		own[l.ID] = l.Own
+	}
+	if !own["kitsu:53"] || !own["kitsu:54"] {
+		t.Errorf("own numbers: %v", own)
+	}
+
+	for range 2 { // numbered once only
+		if id := Whole("kitsu:53", vs); id != "kitsu:53" {
+			t.Errorf("became %s", id)
+		}
+	}
+	st := EpisodeStates("tt53")
+	if len(st) != 3 || !st[[2]int{1, 12}].Watched || !st[[2]int{2, 1}].Watched || !st[[2]int{3, 1}].Watched {
+		t.Errorf("episodes = %v", st)
+	}
+	if st := EpisodeStates("kitsu:55"); !st[[2]int{1, 1}].Watched {
+		t.Error("the special joined too")
+	}
+	if id := Whole("kitsu:54", vs); id != "kitsu:53" || len(HistoryShows()) != 2 {
+		t.Errorf("second entry: %s", id)
+	}
+	if f := LoadFavs().Items; len(f) != 1 || f[0].ID != "kitsu:53" {
+		t.Errorf("favourites = %+v", f)
+	}
+	for _, l := range LocalTitles() {
+		if l.ID == "kitsu:53" && l.Own {
+			t.Error("still its own numbers")
+		}
+	}
+}
+
+// One with no imdb show, pulled while its addon was down, is done waiting
+// once its own list loads.
+func TestWholeNoImdb(t *testing.T) {
+	freshHist(t)
+	SetWatchedByEpisode(HistoryEntry{ID: "kitsu:56", Type: "series", VideoID: "kitsu:56:2", Season: 1, Episode: 2, Part: true}, true)
+	Whole("kitsu:56", []stremio.Video{{ID: "kitsu:56:1", Season: 1, Episode: 1}, {ID: "kitsu:56:2", Season: 1, Episode: 2}})
+	if st := EpisodeStates("kitsu:56"); len(PartIDs()) != 0 || !st[[2]int{1, 2}].Watched {
+		t.Errorf("parts %v, episodes %v", PartIDs(), st)
+	}
+}
+
+// A delete holds for the account it was made on, and one made signed out for
+// those synced here before it. Neither hides what another account has.
+func TestDeletesGoByAccount(t *testing.T) {
+	defer SetOwner(curOwner())
+	at := time.Now().Unix() - 100
+	there := []Remote{
+		{ID: "tt1", Type: "movie", At: at, LastWatched: at, VideoID: "tt1", Pos: 50, Dur: 100, Played: true},
+		{ID: "tt2", Type: "series", At: at, LastWatched: at, VideoID: "tt2:1:1", Season: 1, Episode: 1, Known: true, Pos: 50, Dur: 100, Played: true},
+	}
+	each := func() {
+		ClearShow("tt1")
+		ClearHistoryEntry(HistoryEntry{ID: "tt2", Season: 1, Episode: 1})
+	}
+	reread := func() { hist.Flush(); hist = &historyStore{} }
+	// sync signs in and takes in the account, and counts the rows after.
+	sync := func(acc string) int {
+		SetOwner(acc)
+		ApplyRemote(there)
+		n := len(LoadHistory().Items)
+		Stamp(max(hist.data.Stamp, 0) + 1)
+		reread()
+		return n
+	}
+	drop := func() { // what a sign-out with "remove" leaves, deletes and all
+		hist.load()
+		hist.data.Shows, hist.data.Recent = map[string]*showState{}, nil
+		hist.touch()
+		SetOwner("")
+	}
+	for name, del := range map[string]func(){"all": ClearAllHistory, "each": each} {
+		want := func(what string, got, want int) {
+			t.Helper()
+			if got != want {
+				t.Errorf("%s: %s: %d rows, want %d", name, what, got, want)
+			}
+		}
+
+		freshHist(t)
+		SetOwner("")
+		ApplyRemote(there) // the same titles, watched here
+		del()
+		reread()
+		want("deleted before any account", sync("a"), 2)
+
+		freshHist(t)
+		sync("a")
+		del()
+		drop()
+		want("deleted on a, then b", sync("b"), 2)
+		drop()
+		want("back to a", sync("a"), 0)
+		drop()
+		want("b again", sync("b"), 2)
+		Retag("a", "a2")
+		drop()
+		want("a under a new tag", sync("a2"), 0)
+
+		freshHist(t)
+		sync("a")
+		SetOwner("")
+		del()
+		want("deleted signed out, a again", sync("a"), 0)
+		drop()
+		want("then b, new here", sync("b"), 2)
+		SetOwner("")
+		del()
+		want("deleted signed out, b again", sync("b"), 0)
+
+		for _, c := range []struct {
+			name   string
+			stamp  int64
+			synced bool
+			want   int
+		}{{"no accounts yet", 0, false, 2}, {"synced before it was noted by whom", 5, true, 0}} {
+			freshHist(t)
+			SetOwner("")
+			ApplyRemote(there)
+			hist.data.Stamp, hist.data.Synced = c.stamp, c.synced
+			del()
+			reread()
+			want("a file with "+c.name, sync("a"), c.want)
+		}
+	}
+}
+
+// History from 0.6.9.6, cleared before the first sign-in: the account's ticks,
+// read once the show is opened, are still taken in, and so is all of it at the
+// next sign-in.
+func TestClearedBeforeFirstSignIn(t *testing.T) {
+	defer SetOwner(curOwner())
+	freshHist(t)
+	SetOwner("")
+	now := time.Now().Unix()
+	hist.load()
+	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Cleared: now - 10}
+	SetOwner("a")
+	there := []Remote{{ID: "tt1", Type: "series", At: now - 100, LastWatched: now - 100, VideoID: "tt1:1:2", Season: 1, Episode: 2, Known: true, Pos: 50, Dur: 100, Played: true, Bits: "tt1:x"}}
+	ApplyRemote(there)
+	SaveSynced()
+	Stamp(1)
+	ApplyRemoteBits("tt1", "tt1:x", map[[2]int]bool{{1, 1}: true})
+	if !EpisodeStates("tt1")[[2]int{1, 1}].Watched {
+		t.Error("the tick is missing")
+	}
+	DropAccount("a", func(string) bool { return true })
+	if ApplyRemote(there); !Has("tt1") {
+		t.Error("missing after signing in again")
+	}
+}
+
+// An episode only just opened isn't finished: home offers it under a finished
+// film, not the one after it.
+func TestHomeKeepsAnEpisodeJustOpened(t *testing.T) {
+	freshHist(t)
+	AddHistory(HistoryEntry{ID: "tt7501", Name: "Show", Type: "series", Source: "show", Season: 1, Episode: 4, VideoID: "tt7501:1:4",
+		EpisodeTotal: 9, NextVideoID: "tt7501:1:5", NextSeason: 1, NextEpisode: 5}, 0)
+	UpdatePosition("tt7501:1:4", 2, 1440)
+	AddHistory(HistoryEntry{ID: "tt7502", Name: "Film", Type: "movie", Source: "movie", VideoID: "tt7502"}, 0)
+	UpdatePosition("tt7502", 7200, 7200)
+	if c := ContinueTarget(); c == nil || c.Entry.VideoID != "tt7501:1:4" || c.NextUp {
+		t.Errorf("home offers %+v, want episode 4", c)
+	}
+}
+
+// A show taken out of the Library isn't home's top row, even as the only one.
+func TestHomeTopRowLeavesOutShowTakenOut(t *testing.T) {
+	freshHist(t)
+	r := Remote{ID: "tt7601", Name: "Show", Type: "series", At: 200, LastWatched: 100, VideoID: "tt7601:1:3", Season: 1, Episode: 3, Known: true, Played: true, Left: true}
+	ApplyRemote([]Remote{r})
+	if c := ContinueTarget(); c != nil {
+		t.Errorf("home offers %+v", c.Entry)
+	}
+	r.At, r.Since, r.Left, r.Pos, r.Dur = 300, 200, false, 60, 1440
+	ApplyRemote([]Remote{r})
+	if c := ContinueTarget(); c == nil || c.Position != 60 {
+		t.Errorf("home offers %+v once it is back in", c)
 	}
 }

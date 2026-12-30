@@ -387,6 +387,23 @@ func TestKitsuRegroup(t *testing.T) {
 	}
 }
 
+// The whole show's episodes can come with no ids: the part keeps its own.
+func TestWholeShowWithoutIDs(t *testing.T) {
+	useWorld(t, map[string]any{
+		"kitsu.test/meta/series/kitsu:210.json": map[string]any{"meta": map[string]any{"id": "kitsu:210", "imdb_id": "tt78", "videos": []any{
+			map[string]any{"id": "kitsu:210:1", "season": 1, "episode": 1},
+		}}},
+		"kitsu.test/meta/series/tt78.json": map[string]any{"meta": map[string]any{"id": "tt78", "videos": []any{
+			map[string]any{"season": 1, "episode": 1, "kitsu_id": "210", "kitsuEpisode": 1},
+			map[string]any{"season": 2, "episode": 1, "kitsu_id": "211", "kitsuEpisode": 1},
+		}}},
+	})
+	k := manifestAddon("kitsu.test", `{"name":"Kitsu","resources":[{"name":"meta","types":["series"],"idPrefixes":["kitsu:","tt"]}]}`)
+	if sm := GetSeriesMeta([]Addon{k}, Meta{ID: "kitsu:210"}); len(sm.Videos) != 1 || sm.Videos[0].ID != "kitsu:210:1" || sm.Videos[0].Part {
+		t.Errorf("episodes = %+v", sm.Videos)
+	}
+}
+
 func TestFlexString(t *testing.T) {
 	var d MetaDetail
 	if err := json.Unmarshal([]byte(`{"runtime":120,"imdbRating":"7.1"}`), &d); err != nil || d.Runtime != "120" || d.ImdbRating != "7.1" {
@@ -631,5 +648,51 @@ func TestIDSearchYear(t *testing.T) {
 	addons := []Addon{manifestAddon("up.test", `{"id":"u","resources":["meta"],"types":["series"]}`)}
 	if m, _ := Search(addons, "tt1234567"); len(m) != 1 || m[0].Year != "2017" || m[0].Source != "show" {
 		t.Errorf("found %+v", m)
+	}
+}
+
+// With only one part of an anime loaded, its episodes say so. With the whole
+// show loaded, they are found there by their kitsu id.
+func TestKitsuPartOnly(t *testing.T) {
+	k := manifestAddon("kitsu.test", `{"name":"Kitsu","resources":[{"name":"meta","types":["series","anime"],"idPrefixes":["kitsu:","tt"]}]}`)
+	part := map[string]any{"meta": map[string]any{"id": "kitsu:200", "imdb_id": "tt77", "videos": []any{
+		map[string]any{"id": "kitsu:200:1", "season": 1, "episode": 1},
+	}}}
+	for _, whole := range []map[string]any{
+		{"kitsu.test/meta/series/kitsu:200.json": part},
+		{"kitsu.test/meta/series/kitsu:200.json": part, "kitsu.test/meta/series/tt77.json": map[string]any{"meta": map[string]any{"id": "tt77", "videos": []any{}}}},
+	} {
+		useWorld(t, whole)
+		if sm := GetSeriesMeta([]Addon{k}, Meta{ID: "kitsu:200"}); len(sm.Videos) != 1 || !sm.Videos[0].Part {
+			t.Errorf("not a part: %+v", sm.Videos)
+		}
+	}
+	useWorld(t, map[string]any{"kitsu.test/meta/series/kitsu:200.json": part,
+		"kitsu.test/meta/series/tt77.json": map[string]any{"meta": map[string]any{"id": "tt77", "videos": []any{
+			map[string]any{"id": "tt77:1:1", "season": 1, "episode": 1, "kitsu_id": "100", "kitsuEpisode": 1},
+			map[string]any{"id": "tt77:2:1", "season": 2, "episode": 1, "kitsu_id": "200", "kitsuEpisode": 1},
+		}}}})
+	sm := GetSeriesMeta([]Addon{k}, Meta{ID: "kitsu:200"})
+	if v, ok := sm.Kitsu("kitsu:200:1"); !ok || v.Season != 2 || v.Part {
+		t.Errorf("found %+v %v", v, ok)
+	}
+	if _, ok := sm.Kitsu("kitsu:200:9"); ok {
+		t.Error("found an episode that isn't there")
+	}
+}
+
+// An anime entry opened by another site's id gets its whole show too.
+func TestWholeShowByMalID(t *testing.T) {
+	a := manifestAddon("kitsu.test", `{"name":"Kitsu","resources":[{"name":"meta","types":["series"],"idPrefixes":["kitsu:","mal:","tt"]}]}`)
+	useWorld(t, map[string]any{
+		"kitsu.test/meta/series/mal:9.json": map[string]any{"meta": map[string]any{"id": "kitsu:201", "imdb_id": "tt79", "videos": []any{
+			map[string]any{"id": "kitsu:201:1", "season": 1, "episode": 1},
+		}}},
+		"kitsu.test/meta/series/tt79.json": map[string]any{"meta": map[string]any{"id": "tt79", "videos": []any{
+			map[string]any{"id": "tt79:1:1", "season": 1, "episode": 1, "kitsu_id": "200", "kitsuEpisode": 1},
+			map[string]any{"id": "tt79:2:1", "season": 2, "episode": 1, "kitsu_id": "201", "kitsuEpisode": 1},
+		}}}})
+	if sm := GetSeriesMeta([]Addon{a}, Meta{ID: "mal:9"}); sm.ID != "tt79" || len(sm.Videos) != 2 {
+		t.Errorf("got %s with %d episodes", sm.ID, len(sm.Videos))
 	}
 }

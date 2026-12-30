@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"stremio-cliuwu/internal/download"
 	"stremio-cliuwu/internal/store"
 	"stremio-cliuwu/internal/stremio"
 )
@@ -149,4 +150,41 @@ func TestFileLinksAskedFor(t *testing.T) {
 	if s.withLinks([]int{1, 2}, func() tea.Cmd { ran++; return nil }); ran != 2 {
 		t.Error("asked again for links it has")
 	}
+}
+
+// A folder downloads without the file no addon has a link for, which is asked
+// for once.
+func TestFolderWithAFileWithoutLink(t *testing.T) {
+	var asked []string
+	saved := stremio.HTTPClient.Transport
+	stremio.HTTPClient.Transport = linkServer{&asked}
+	t.Cleanup(func() { stremio.HTTPClient.Transport = saved; stremio.ClearStreams() })
+	var lib stremio.Manifest
+	json.Unmarshal([]byte(`{"types":["library"],"idPrefixes":["aio:"],"resources":["meta","stream"]}`), &lib)
+	useCtx(t, &appCtx{cfg: &store.Config{DownloadDir: t.TempDir()}, downloader: download.New(),
+		addons: []stremio.Addon{{TransportURL: "https://aio.test/manifest.json", Manifest: lib}}})
+	s := newFileListScreen(stremio.Meta{ID: "aio:1", Type: "other", Name: "Pack", Base: "https://aio.test"})
+	s.Update(filesMsg{id: s.id, videos: []FileVideo{
+		{ID: "aio:1:1", Title: "P/a.mkv", Streams: []stremio.Stream{{URL: "http://127.0.0.1:1/a.mkv"}}},
+		{ID: "aio:2:1", Title: "P/b.mkv"}}})
+
+	cmd := s.downloadAll()
+	for n := 0; ; n++ {
+		b, ok := cmd().(tea.BatchMsg)
+		if !ok {
+			break
+		}
+		if n == 3 {
+			t.Fatalf("still asking, after %d requests", len(asked))
+		}
+		_, cmd = s.Update(b[1]())
+	}
+	if len(asked) != 1 {
+		t.Errorf("asked %v", asked)
+	}
+	ds := ctx.downloader.Snapshot()
+	if len(ds) != 1 || ds[0].Label != "a.mkv" {
+		t.Fatalf("queued %+v", ds)
+	}
+	ctx.downloader.Cancel(ds[0].ID)
 }

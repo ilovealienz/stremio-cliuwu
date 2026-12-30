@@ -87,6 +87,12 @@ func (s *downloadsScreen) rebuild() {
 
 		case download.Queued:
 			it.Sub = stHint.Render("waiting its turn")
+			if d.Waiting {
+				it.Sub = stHint.Render("lost the connection · trying again on its own")
+				if d.Total > 0 {
+					it.Sub = progressBar(d.Frac(), 20) + "  " + it.Sub
+				}
+			}
 			it.Badge = grey("queued")
 
 		case download.Done:

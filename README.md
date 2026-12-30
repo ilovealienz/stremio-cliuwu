@@ -162,7 +162,8 @@ that setting takes a list, so `eng, en, English` all count as English.
 **`D` downloads a stream.** One at a time, resumable, into a folder layout you
 can change in settings. Progress shows at the bottom wherever you are. On the
 downloads screen `x` stops one and `enter` picks it back up, `D` deletes it
-(a finished one only leaves the list).
+(a finished one only leaves the list). After a lost connection they carry on by
+themselves.
 With [aria2](https://aria2.github.io) installed, **use aria2c** under downloads
 in settings fetches over 4 connections at once. It's off by default and at your
 own risk: some debrid services limit connections and may flag accounts.

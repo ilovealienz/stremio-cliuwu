@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -513,6 +514,54 @@ func TestRemovedTitleStaysOutAfterSigningIn(t *testing.T) {
 	f.set(func() { json.Unmarshal(f.items["tt1"], &h) })
 	if !h.Removed || h.Temp {
 		t.Errorf("removed %v, temp %v", h.Removed, h.Temp)
+	}
+}
+
+// A title taken out of the Library part way, favourited again here: it is on
+// home again, at the place it has there.
+func TestFavouritedAgainIsBackOnHome(t *testing.T) {
+	item := func(id, typ, video string, times int) json.RawMessage {
+		raw := accItem(id, typ, "2026-12-16T10:00:00.000Z", fmt.Sprintf(
+			`{"lastWatched":"2026-12-16T10:00:00.000Z","timesWatched":%d,"timeOffset":600000,"duration":2400000,"video_id":%q}`, times, video))
+		return bytes.Replace(raw, []byte(`"removed":false`), []byte(`"removed":true`), 1)
+	}
+	for _, c := range []struct {
+		typ, video, want string
+		times            int
+	}{{"series", ":1:2", "1:2@600", 0}, {"series", ":1:2", "1:2@600", 1}, {"movie", "", "0:0@600", 0}, {"movie", "", "", 1}} {
+		for _, by := range []string{"key", "sign-in"} {
+			f := setup(t)
+			runs++
+			id := fmt.Sprintf("tt74%d", runs)
+			f.items[id] = item(id, c.typ, id+c.video, c.times)
+			var want []string
+			if c.want != "" {
+				want = []string{c.want}
+			} else { // with no place there, it isn't read again
+				f.items[id] = bytes.Replace(f.items[id], []byte("600000"), []byte("0"), 1)
+			}
+			pullAll(t)
+			if h := onHome(id); len(h) > 0 {
+				t.Fatalf("%v: home = %v before", c, h)
+			}
+			store.ToggleFav(store.Favourite{Name: "N", ID: id, Type: c.typ, Source: "show"})
+			if by == "key" {
+				Library(Track{ShowID: id, VideoID: id, Name: "N", Type: c.typ}, true)
+				Flush(2 * time.Second)
+			} else if _, err := Upload(slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return l.ID != id }), nil); err != nil {
+				t.Fatal(err)
+			}
+			forgetSeen(false) // as after a restart
+			n := f.count("datastoreGet")
+			pullAll(t)
+			if h := onHome(id); !slices.Equal(h, want) {
+				t.Errorf("%v by %s: home = %v", c, by, h)
+			}
+			pullAll(t)
+			if got := f.count("datastoreGet") - n; got != len(want) {
+				t.Errorf("%v by %s: read %d times", c, by, got)
+			}
+		}
 	}
 }
 

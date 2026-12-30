@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -40,6 +39,7 @@ type seasonScreen struct {
 	// Set when resuming from history: the episode to open, and where in it.
 	autoOpen    bool // go on to autoEpisode's streams
 	autoEpisode int
+	autoVideo   string
 	autoResume  float64
 	sm          stremio.SeriesMeta
 	seasons     []int
@@ -77,7 +77,7 @@ func (s *seasonScreen) Init() tea.Cmd {
 		s.busy.start("fetching episode list…"),
 		func() tea.Msg {
 			sm := stremio.GetSeriesMeta(addons, m)
-			if sm.ID != m.ID && strings.HasPrefix(sm.ID, "kitsu:") {
+			if sm.ID != "" && sm.ID != m.ID {
 				account.ApplyBits(sm.ID, sm.Videos) // the whole show's, which the screen takes on
 			}
 			account.ApplyBits(cmp.Or(m.ID, sm.ID), sm.Videos) // history keeps the id it was opened by
@@ -185,8 +185,9 @@ func (s *seasonScreen) rebuild() {
 // startSeason is the season to open on: the one you're in, or the first that
 // isn't all watched. Specials only when that's all there is.
 func (s *seasonScreen) startSeason() int {
+	home := store.KeptAs(s.show.ID) // can be under another id
 	for _, c := range store.ContinueList(store.CfgNow().HistoryMax) {
-		if c.Entry.ID == s.show.ID {
+		if c.Entry.ID == s.show.ID || c.Entry.ID == home {
 			return c.Entry.Season
 		}
 	}
@@ -223,9 +224,10 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		// 3" over a list of every season — and, worse, history keys on the
 		// cour you came in through, so watching season 1 and season 3 builds
 		// two separate records for one show.
-		landOn, regrouped := 0, false
+		landOn, regrouped, picked := 0, false, ""
 		if s.sm.ID != "" && s.sm.ID != s.show.ID {
-			landOn, regrouped = s.sm.SeasonOf(stremio.KitsuIDOf(s.show.ID))
+			picked = stremio.KitsuIDOf(s.show.ID)
+			landOn, regrouped = s.sm.SeasonOf(picked)
 			s.show.ID = s.sm.ID
 			if s.sm.Name != "" {
 				s.show.Name = s.sm.Name
@@ -235,10 +237,22 @@ func (s *seasonScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 		}
 
+		if v, ok := s.sm.Kitsu(s.autoVideo); ok && s.jumpTo >= 0 {
+			s.jumpTo, s.autoEpisode = v.Season, v.Episode // saved with its part's numbers
+		}
+
 		s.rebuild()
 		switch {
 		case s.jumpTo >= 0:
 		case regrouped:
+			// A later part, or the specials, opens on itself. The first part
+			// stands for the show, and one part can be several seasons.
+			start := s.startSeason()
+			if landOn == 1 || landOn > 0 && slices.ContainsFunc(s.sm.Videos, func(v stremio.Video) bool {
+				return v.Season == start && v.KitsuID == picked
+			}) {
+				landOn = start
+			}
 			s.list.Focus(indexOfSeason(s.seasons, landOn))
 		default:
 			s.list.Focus(indexOfSeason(s.seasons, s.startSeason()))
@@ -590,7 +604,7 @@ func (s *episodeScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 					Name: s.show.Name, ID: s.show.ID, Type: "series",
 					Source: s.show.Source, Year: s.show.Year,
 					Season: s.season, Episode: v.Episode,
-					VideoID: v.ID, EpTitle: v.Title,
+					VideoID: v.ID, EpTitle: v.Title, Part: v.Part,
 					EpisodeTotal: len(s.eps),
 				}
 

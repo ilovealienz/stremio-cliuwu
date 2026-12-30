@@ -22,24 +22,29 @@ import (
 // It reports how many titles went up. One whose episode list didn't load
 // stays for the next time, as it would look sent without its ticks.
 func Upload(titles []store.Local, videos func(store.Local) []stremio.Video) (int, error) {
-	return upload(titles, videos, nil, false)
+	return upload(Current(), titles, videos, nil, false)
 }
 
 // upload is Upload, sending too what changed here since before, the account
 // as last synced, where the account has changed later still. whole is before
-// being all of the account, so a title not in it was new to it.
-func upload(titles []store.Local, videos func(store.Local) []stremio.Video, before map[string]int64, whole bool) (int, error) {
-	key := Current().Key
-	if !signedIn() {
+// being all of the account, so a title not in it was new to it. who is the
+// account it is for, whoever signs in meanwhile.
+func upload(who Session, titles []store.Local, videos func(store.Local) []stremio.Video, before map[string]int64, whole bool) (int, error) {
+	key := who.Key
+	if key == "" || Current().Key != key {
 		return 0, nil
+	}
+	if expired.Load() {
+		return 0, ErrSession
 	}
 	rows, err := listRows(key)
 	if err != nil {
 		return 0, pullErr(key, err)
 	}
+	kitsu := Kitsu.Load()
 	var parts, todo []part
 	for _, l := range titles {
-		if !Mine(l) || l.Type == "other" { // another account's, or a library's files: they go up as played
+		if !who.mine(l) || l.Type == "other" && !l.Fav { // another account's, or a library's files: they go up as played
 			continue
 		}
 		for _, p := range partsOf(l, videos) {
@@ -53,9 +58,13 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 	for _, l := range parts {
 		id := l.acc
 		ms, has := rows[id]
+		if l.Fav && !lib[id] && slices.ContainsFunc(l.also, func(x string) bool { return lib[x] }) {
+			l.Fav = false // there under another of its items: once is enough
+		}
 		ticks := (l.MovieWatched || len(l.Watched) > 0) && (!l.Synced || len(l.Unsent) > 0)
 		pos := l.Pos > 0 && !l.Synced // the account's may never have been played
-		if !has || ms < l.At*1000 || l.Synced && len(l.Unsent) > 0 || l.Fav && !lib[id] && !slices.ContainsFunc(l.also, func(x string) bool { return lib[x] }) || before == nil && (ticks || pos) || (whole || before[id] != 0) && l.At*1000 > l.synced(before) {
+		l.wiped = !has && l.Synced && before != nil && slices.ContainsFunc(l.also, func(x string) bool { return seen[x] != 0 && cleared[x] })
+		if !l.wiped && (!has || ms < l.At*1000) || l.Synced && len(l.Unsent) > 0 || l.Fav && !lib[id] || before == nil && (ticks || pos) || (whole || l.wiped || before[id] != 0) && l.At*1000 > l.synced(before) {
 			todo = append(todo, l)
 		}
 	}
@@ -82,6 +91,9 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 		raws, err := getItems(key, ids)
 		if err != nil {
 			return pullErr(key, err)
+		}
+		if Kitsu.Load() != kitsu {
+			return errAnimeSet // the ids are the other kind's
 		}
 		have := map[string][]byte{}
 		for _, raw := range raws {
@@ -115,12 +127,12 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 			switch {
 			case out:
 				since = 1 // all that is left of it
-			case before[id] != 0:
+			case before[id] != 0 || l.wiped:
 				since = l.synced(before)
 			case built[id] || before == nil && !l.Synced || whole:
 				since = 0 // never synced, or another part of the same anime went first
 			case before == nil && rows[id] != 0 && rows[id] < l.At*1000:
-				since = rows[id] // what went up before that may be unticked there
+				since = l.synced(rows) // what went up before that may be unticked there
 			}
 			if _, has := rows[id]; have[id] == nil && (has || hasTitle(key, id)) {
 				left++ // a new item would replace the account's
@@ -139,6 +151,9 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 				left++
 			case b != nil:
 				have[id], put[id], built[id] = b, b, true
+				if l.Fav {
+					store.NoteFav(l.ID, id)
+				}
 			}
 			if err == nil && len(l.Unsent) > 0 {
 				up, sinces = append(up, l), append(sinces, since)
@@ -175,9 +190,10 @@ func upload(titles []store.Local, videos func(store.Local) []stremio.Video, befo
 // part is a title, or what it has of one of its account items.
 type part struct {
 	store.Local
-	acc  string   // the account's id
-	rest bool     // another of the title's items was played last
-	also []string // the title's other items there
+	acc   string   // the account's id
+	rest  bool     // another of the title's items was played last
+	also  []string // the title's other items there
+	wiped bool     // new there, after another item was cleared: what is older stays off
 }
 
 // keep leaves out what was deleted or unticked here since l was listed. It
@@ -267,11 +283,12 @@ func (p part) synced(before map[string]int64) int64 {
 	return ms
 }
 
-// partsOf splits an anime with kitsu ids on: each kitsu entry is an item of
+// partsOf splits an anime that goes under kitsu ids: each kitsu entry is an item of
 // its own there, and what has none goes to the imdb one.
 func partsOf(l store.Local, videos func(store.Local) []stremio.Video) []part {
 	own := part{Local: l, acc: forAccount(Track{ShowID: l.ID, VideoID: l.ID}).ShowID, also: append(store.Aliases(l.ID), l.ID)}
-	if !Kitsu.Load() || l.Type != "series" || !strings.HasPrefix(l.ID, "kitsu:") {
+	isKitsu := func(id string) bool { return strings.HasPrefix(id, "kitsu:") }
+	if l.Type != "series" || l.Own || !isKitsu(l.ID) && l.Source != "anime" && !slices.ContainsFunc(own.also, isKitsu) || !onKitsu(Track{ShowID: l.ID, VideoID: l.ID}) {
 		return []part{own}
 	}
 	accOf := map[[2]int]string{}
@@ -333,6 +350,8 @@ func watchedAfter(l store.Local, t int64) (out [][2]int) {
 	return out
 }
 
+var errAnimeSet = errors.New("the anime setting changed, sync again")
+
 var errNoEpisodes = errors.New("no episode list")
 
 // uploadItem is the account's item with what l has put on top, nil when that
@@ -343,6 +362,11 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 		return nil, nil // nothing worth sending
 	}
 	t := Track{ShowID: id, VideoID: id, Name: l.Name, Type: l.Type}
+	if l.Type == "other" && Claimed != nil {
+		if _, kind := Claimed(l.Type, id); kind != "" {
+			t.Type = kind
+		}
+	}
 	it, err := parseItem(raw, t, at)
 	if err != nil {
 		return nil, err
@@ -360,6 +384,9 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 		defer func() {
 			h := it.head
 			h.MTime, h.Hints = head.MTime, head.Hints // encode fills these
+			if l.ByHand && l.Type == "series" && len(l.Watched) == 0 {
+				st.LastWatched = it.st.LastWatched // a tick or untick sent before: its date alone isn't worth sending
+			}
 			if reflect.DeepEqual(head, h) && reflect.DeepEqual(st, it.st) {
 				b = nil
 			}
@@ -367,7 +394,9 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 	}
 	// The item as read, not the list before it: it may have changed since.
 	resume := true
-	if m, err := time.Parse(time.RFC3339, it.head.MTime); raw != nil && err == nil && m.Unix() >= l.At {
+	// As last synced, from another of the title's items: that one has it.
+	same := since > 0 && since < math.MaxInt64 && l.At <= since/1000
+	if m, err := time.Parse(time.RFC3339, it.head.MTime); raw != nil && err == nil && (same || m.Unix() >= l.At) {
 		if l.At > since/1000 {
 			// Changed on both sides: ticks add up, the last one played resumes.
 			// Never synced and no telling when it was watched: the account's stays.
@@ -406,15 +435,26 @@ func uploadItem(raw []byte, id string, l store.Local, videos func(store.Local) [
 	}
 
 	if len(l.Watched) > 0 || l.Pos > 0 {
-		if t.Videos = videos(l); len(t.Videos) == 0 {
+		if t.Videos = videos(l); len(t.Videos) == 0 || l.ID != id && strings.HasPrefix(id, "tt") && partOnly("", id, t.Videos) {
 			return nil, errNoEpisodes
+		}
+		if l.Part && !t.Videos[0].Part {
+			return nil, errNoEpisodes // numbered as another list: see store.Whole
 		}
 	}
 	byEp := map[[2]int]string{}
 	for _, v := range t.Videos {
 		byEp[[2]int{v.Season, v.Episode}] = v.ID
 	}
-	if k, ok := strings.CutPrefix(id, "kitsu:"); ok && Kitsu.Load() {
+	if k := stremio.KitsuIDOf(l.ID); l.Own && slices.ContainsFunc(t.Videos, func(v stremio.Video) bool { return v.KitsuID == k }) {
+		clear(byEp) // the list is the whole show's
+		for _, v := range t.Videos {
+			if v.KitsuID == k && v.KitsuEpisode > 0 {
+				byEp[[2]int{1, v.KitsuEpisode}] = v.ID
+			}
+		}
+	}
+	if k, ok := strings.CutPrefix(id, "kitsu:"); ok {
 		if vs, m := asKitsu(t.Videos, k); len(vs) > 0 {
 			for se, v := range byEp {
 				byEp[se] = m[v] // "" for another kitsu entry's episodes

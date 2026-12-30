@@ -122,6 +122,54 @@ func TestAccountRowsInSettings(t *testing.T) {
 	}
 }
 
+// Sign out is the last account row, and the cursor stays on its row when the
+// profile ones appear or go.
+func TestAccountRowOrder(t *testing.T) {
+	cfg := store.Config{}
+	cfg.SetDefaults()
+	useCtx(t, &appCtx{cfg: &cfg})
+	t.Cleanup(func() { account.SignOut(false) })
+	check := func(s *settingsScreen, want ...string) {
+		t.Helper()
+		var got []string
+		for _, r := range s.rows[1:] {
+			if r.act == nil {
+				break
+			}
+			got = append(got, r.label)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("rows %q, want %q", got, want)
+		}
+	}
+	one := []string{"account", "sync now", "auto sync", "history deletes", "anime on stremio", "anime titles", "sign out"}
+	more := []string{"account", "sync now", "auto sync", "switch profile", "ask who's watching",
+		"history deletes", "anime on stremio", "anime titles", "sign out"}
+
+	account.SignOut(false)
+	check(newSettingsScreen(), "sign in", "auto sync", "history deletes", "anime on stremio", "anime titles")
+
+	plain := account.Session{Key: "k", Email: "a@b.c", Linked: true}
+	profile := account.Session{Key: "k", Email: "a@b.c", Profile: "deez", Linked: true}
+	for _, c := range []struct {
+		from, to account.Session
+		rows     []string
+	}{{plain, profile, more}, {profile, plain, one}} {
+		for _, label := range one {
+			account.SignIn(c.from)
+			s := newSettingsScreen()
+			s.SetSize(120, 40)
+			s.list.Focus(slices.IndexFunc(s.rows, func(r settingRow) bool { return r.label == label }))
+			account.SignIn(c.to)
+			s.rebuild()
+			check(s, c.rows...)
+			if on := s.rows[s.list.Selected()].label; on != label {
+				t.Errorf("cursor went from %q to %q", label, on)
+			}
+		}
+	}
+}
+
 // A code arriving while help covers the screen still reaches it.
 func TestLinkReachesCoveredScreen(t *testing.T) {
 	s := newAccountScreen()

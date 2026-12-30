@@ -978,8 +978,8 @@ func TestLibraryRemovalKeepsThePlace(t *testing.T) {
 	at(1800, 1)
 	item("2026-12-04T10:00:00.000Z", 2400000, true)
 	at(2400, 1)
-	item("2026-12-05T10:00:00.000Z", 0, true) // cleared there
-	at(0, 1)
+	item("2026-12-05T10:00:00.000Z", 0, true) // cleared there: home doesn't offer it from 0:00
+	at(0, 0)
 
 	f.set(func() { // seen once and started again, before this device knew it
 		f.items["tt8"] = json.RawMessage(`{"_id":"tt8","name":"G","type":"movie","removed":true,"temp":false,"_ctime":"2026-01-01T00:00:00.000Z","_mtime":"2026-12-05T10:00:00.000Z","state":{"lastWatched":"2026-12-05T10:00:00.000Z","timeOffset":1800000,"duration":5400000,"timesWatched":1,"flaggedWatched":1,"video_id":"tt8"}}`)
@@ -987,5 +987,165 @@ func TestLibraryRemovalKeepsThePlace(t *testing.T) {
 	Pull(true)
 	if p, _, seen := store.GetPositionByEpisode("tt8", 0, 0); p != 0 || !seen {
 		t.Errorf("new here: at %v, watched %v", p, seen)
+	}
+}
+
+// What another device did shows on home here at the next pull, before the show
+// is opened and its ticks are read.
+func TestHomeFollowsOtherDevices(t *testing.T) {
+	id, at := "tt91", time.Now().Add(-time.Hour)
+	vid := func(e int) string { return fmt.Sprintf("%s:1:%d", id, e) }
+	var vs []stremio.Video
+	for e := 1; e <= 4; e++ {
+		vs = append(vs, stremio.Video{ID: vid(e), Season: 1, Episode: e, Released: "2020-01-01T00:00:00.000Z"})
+	}
+	// Ticks don't move lastWatched, playing does.
+	item := func(f *fakeAPI, mins, watched, ep int, offset float64, flagged int, ticks ...int) {
+		w := make([]bool, len(vs))
+		for _, e := range ticks {
+			w[e-1] = true
+		}
+		mt, lw := stamp(at.Add(time.Duration(mins)*time.Minute)), stamp(at.Add(time.Duration(watched)*time.Minute))
+		f.set(func() {
+			f.items[id] = json.RawMessage(fmt.Sprintf(`{"_id":%q,"name":"S","type":"series","removed":true,"temp":true,"_ctime":%q,"_mtime":%q,"state":{"lastWatched":%q,"timeOffset":%v,"duration":1440000,"timesWatched":0,"flaggedWatched":%d,"video_id":%q,"watched":%q}}`,
+				id, mt, mt, lw, offset, flagged, vid(ep), encodeWatched(w, episodeIDs(vs))))
+		})
+		if _, err := Pull(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := func() string {
+		out := ""
+		for _, c := range store.ContinueList(5) {
+			out += fmt.Sprintf("%s@%.0f", c.Entry.VideoID, c.Position)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name, want, opened string
+		then               func(f *fakeAPI)
+	}{
+		{"the last one finished", "", "", func(f *fakeAPI) { item(f, 5, 5, 4, 0, 1, 1, 2, 4) }},
+		{"the current one ticked", vid(4) + "@0", vid(4) + "@0", func(f *fakeAPI) { item(f, 5, 1, 4, 1, 0, 1, 2, 3) }},
+		{"the season ticked", "", "", func(f *fakeAPI) { item(f, 5, 1, 3, 0, 0, 1, 2, 3, 4) }},
+		{"an episode ticked after a gap", vid(3) + "@600", vid(3) + "@600", func(f *fakeAPI) { item(f, 5, 1, 3, 600000, 0, 1, 2, 4) }},
+		{"deleted", "", "", func(f *fakeAPI) { item(f, 5, 1, 3, 0, 0) }},
+		{"deleted, then watched again", vid(2) + "@0", vid(2) + "@0", func(f *fakeAPI) {
+			item(f, 5, 1, 3, 0, 0)
+			item(f, 9, 9, 2, 1, 0, 1)
+		}},
+		{"finished with one skipped", "", vid(4) + "@0", func(f *fakeAPI) { item(f, 5, 5, 3, 0, 1, 1, 2, 3) }},
+	} {
+		f := alone(t)
+		item(f, 1, 1, 3, 600000, 0, 1, 2)
+		if got := home(); got != vid(3)+"@600" {
+			t.Fatalf("%s: starts at %q", c.name, got)
+		}
+		c.then(f)
+		if got := home(); got != c.want {
+			t.Errorf("%s: home offers %q, want %q", c.name, got, c.want)
+		}
+		ApplyBits(id, vs)
+		if got := home(); got != c.opened {
+			t.Errorf("%s, once opened: home offers %q, want %q", c.name, got, c.opened)
+		}
+	}
+}
+
+// The rest of a season ticked on another device, after an episode played here:
+// home doesn't go on with one of those. A season's last finished there is in
+// history on a device that never had the show.
+func TestSeasonDoneElsewhere(t *testing.T) {
+	id := "tt92"
+	var vs []stremio.Video
+	for e := 1; e <= 4; e++ {
+		vs = append(vs, stremio.Video{ID: fmt.Sprintf("%s:1:%d", id, e), Season: 1, Episode: e})
+	}
+	item := func(f *fakeAPI, at time.Time, ep, offset, flagged int, watched time.Duration, w ...bool) {
+		mt, lw := stamp(at), stamp(at.Add(watched))
+		f.set(func() {
+			f.items[id] = json.RawMessage(fmt.Sprintf(`{"_id":%q,"name":"S","type":"series","removed":true,"temp":true,"_ctime":%q,"_mtime":%q,"state":{"lastWatched":%q,"timeOffset":%d,"duration":1440000,"timesWatched":0,"flaggedWatched":%d,"video_id":"%s:1:%d","watched":%q}}`,
+				id, mt, mt, lw, offset, flagged, id, ep, encodeWatched(w, episodeIDs(vs))))
+		})
+		if _, err := Pull(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	play := func(pos float64) *fakeAPI {
+		f := alone(t)
+		if _, err := Pull(true); err != nil {
+			t.Fatal(err)
+		}
+		store.AddHistory(store.HistoryEntry{ID: id, Name: "S", Type: "series", Source: "show", Season: 1, Episode: 2, EpisodeTotal: 4,
+			VideoID: id + ":1:2", NextVideoID: id + ":1:3", NextSeason: 1, NextEpisode: 3}, 100)
+		store.UpdatePosition(id+":1:2", pos, 1440)
+		seenMu.Lock()
+		loadSeen()
+		seen[id] = time.Now().UnixMilli() // as this device sent it
+		seenMu.Unlock()
+		return f
+	}
+	f := play(1440)
+	if c := store.ContinueTarget(); c == nil || c.Entry.Episode != 3 {
+		t.Fatalf("starts at %+v", c)
+	}
+	item(f, time.Now().Add(5*time.Second), 2, 0, 0, 0, true, true, true, true)
+	if c := store.ContinueTarget(); c != nil {
+		t.Errorf("home offers %+v, all ticked there", c.Entry)
+	}
+
+	// Deleted there, then the same one watched again there.
+	f = play(1440)
+	item(f, time.Now().Add(5*time.Second), 2, 0, 0, 0)
+	if c := store.ContinueTarget(); c != nil {
+		t.Errorf("home offers %+v, deleted there", c.Entry)
+	}
+	item(f, time.Now().Add(9*time.Second), 3, 1, 0, 0, false, true)
+	if c := store.ContinueTarget(); c == nil || c.Entry.Episode != 3 {
+		t.Errorf("home offers %+v, want the episode after the one watched again", c)
+	}
+
+	// Left part way here, ticked there.
+	f = play(600)
+	item(f, time.Now().Add(5*time.Second), 3, 1, 0, -time.Hour, true, true)
+	if c := store.ContinueTarget(); c == nil || c.Entry.Episode != 3 {
+		t.Errorf("home offers %+v, want the episode after the one ticked", c)
+	}
+
+	f = alone(t)
+	item(f, time.Now(), 4, 0, 1, 0, true, true, true, true)
+	if h := store.LoadHistory().Items; len(h) != 1 || h[0].Episode != 4 || !h[0].Watched {
+		t.Errorf("history has %+v, want the last episode", h)
+	}
+}
+
+func TestTickedFrom(t *testing.T) {
+	vs := []stremio.Video{}
+	for _, se := range [][2]int{{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {2, 5}} {
+		vs = append(vs, stremio.Video{ID: fmt.Sprintf("tt5:%d:%d", se[0], se[1]), Season: se[0], Episode: se[1]})
+	}
+	ids := episodeIDs(vs)
+	field := func(w ...bool) string { return encodeWatched(w, ids) }
+	for _, c := range []struct {
+		field string
+		s, e  int
+		to    int // 0 for not known to be watched
+	}{
+		{field(true, true, false, false, false, false), 1, 2, 2},
+		{field(true, true, false, false, false, false), 1, 1, 2},
+		{field(true, true, false, false, false, false), 1, 3, 0},
+		{field(true, true, false, false, false, false), 2, 1, 0},
+		{field(true, false, true, true, true, true), 2, 2, 5},  // no episode 3: the bits between are all set
+		{field(true, false, false, true, true, true), 2, 2, 0}, // so can't be told here
+		{field(false, false, true, false, false, true), 2, 1, 0},
+		{field(true, true, true, false, false, false), 1, 1, 0}, // the anchor is in season 2
+		{field(false, false, false, false, false, false), 1, 1, 0},
+		{"undefined:1:eJxiAAQAAP//AAEAAQ==", 1, 1, 0},
+		{"tt5:1:1:9:x", 1, 1, 0},
+		{"", 1, 1, 0},
+	} {
+		if v, to, ok := tickedFrom(c.field, "tt5", c.s, c.e); ok != (c.to > 0) || ok && (to != c.to || v != fmt.Sprintf("tt5:%d:%d", c.s, to)) {
+			t.Errorf("%s %d:%d: got %q %d %v, want to %d", c.field, c.s, c.e, v, to, ok, c.to)
+		}
 	}
 }

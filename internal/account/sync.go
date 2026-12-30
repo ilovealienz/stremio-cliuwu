@@ -68,14 +68,14 @@ func Handles(typ, id string) bool {
 // forAccount puts a title under the id the account knows it by: an anime
 // shown here with imdb episodes goes under that imdb id, which Cinemeta, and
 // so every Stremio app, can look up. With Kitsu on, it goes under its kitsu
-// entry instead.
+// entry instead, as it does when the account has it only that way.
 func forAccount(t Track) Track {
 	if t.Type == "other" && Claimed != nil {
 		if _, kind := Claimed(t.Type, t.ShowID); kind != "" {
 			t.Type = kind // as the addon has it, so the account's apps can open it
 		}
 	}
-	if Kitsu.Load() {
+	if onKitsu(t) {
 		kt, _, ok := toKitsu(t, nil)
 		if ok || imdbOf(t.VideoID) == "" {
 			return kt
@@ -88,18 +88,23 @@ func forAccount(t Track) Track {
 	if noteOrder(t.ShowID, t.Videos) || store.IsOrder(t.ShowID) { // its list may not have loaded
 		return t
 	}
+	if addonID(t.ShowID) && playedThere(t.ShowID) {
+		return t // as Stremio has it: under the imdb id too, that one would be left behind
+	}
 	tt := imdbOf(t.VideoID)
 	for i := 0; tt == "" && i < len(t.Videos); i++ {
 		tt = imdbOf(t.Videos[i].ID)
 	}
 	if tt == "" {
-		tt = knownImdb(t.ShowID)
+		if !partOnly(t.VideoID, t.ShowID, t.Videos) {
+			tt = knownImdb(t.ShowID)
+		}
 	} else {
 		imdbMu.Lock()
 		imdbs[t.ShowID] = tt
 		imdbMu.Unlock()
 	}
-	if tt == "" {
+	if tt == "" || addonID(t.ShowID) && clearedThere(t.ShowID) && !playedThere(tt) {
 		return t
 	}
 	if t.VideoID == t.ShowID {
@@ -107,6 +112,23 @@ func forAccount(t Track) Track {
 	}
 	t.ShowID = tt
 	return t
+}
+
+// addonID reports an addon's own id for a title, such as "tmdb:1399", and not
+// an anime's.
+func addonID(id string) bool {
+	return strings.HasPrefix(id, "tmdb:") || !Syncable(id)
+}
+
+// partOnly reports a title kept under its imdb show, with none of that show's
+// episodes to go by: the whole show's list didn't load, or came from an addon
+// with ids of its own. The show doesn't have those: its ticks would no longer
+// match its episodes, for good.
+func partOnly(video, show string, videos []stremio.Video) bool {
+	if len(videos) == 0 {
+		return video != show && imdbOf(video) == ""
+	}
+	return !slices.ContainsFunc(videos, func(v stremio.Video) bool { return imdbOf(v.ID) != "" })
 }
 
 // noteOrder reports an addon's title with episodes of several shows, and has
@@ -174,7 +196,7 @@ type play struct {
 	finished bool
 	final    bool // stopped: push and forget
 	gone     bool // deleted since
-	off      bool // deleted or unticked while open, and not played on since
+	off      bool // deleted, unticked or ticked while open, and not played on since
 	dirty    bool
 	due      bool
 	out      bool // being sent
@@ -196,6 +218,8 @@ type mark struct {
 	tries int
 	noes  int // tries turned down, not just unanswered
 	at    time.Time
+
+	pos, dur float64 // seconds, for opPlace
 }
 
 // clears reports a mark that takes a whole title's history away.
@@ -212,6 +236,7 @@ const (
 	opForget // deleted from history here: unwatched, and out of Continue Watching
 	opWipe   // the whole title deleted from history
 	opLibrary
+	opPlace // stopped part way through, when the stop itself couldn't go up
 )
 
 // A change waits gatherFor for another, up to gatherMax in all. It is saved
@@ -265,8 +290,14 @@ func SetManual(on bool) {
 	Manual.Store(on)
 	if on {
 		// Its end won't be reported any more, and an open play holds back
-		// pulls. Sync now sends its progress from history.
+		// pulls. Sync now sends its progress from history, but not a place
+		// after ticks that wait too.
 		mu.Lock()
+		for _, p := range plays {
+			if p.final { // stopped, but not up yet
+				keepStop(p)
+			}
+		}
 		plays = nil
 		mu.Unlock()
 	}
@@ -378,10 +409,11 @@ func Finished(t Track, dur float64) {
 }
 
 // tickLater queues the tick of a file watched with Manual on or an expired
-// sign-in. Left to history alone, it would look older than a change to the
-// same title sent first, and never go up.
+// sign-in, or its place with an expired one. Left to history alone, it would
+// look older than a change to the same title sent first, and never go up.
 func tickLater(t Track, pos, dur float64) {
-	if Current().Key == "" || !store.IsWatchedAt(pos, dur) {
+	done := store.IsWatchedAt(pos, dur)
+	if Current().Key == "" || !done && Manual.Load() { // SyncNow reads the place from history
 		return
 	}
 	title := t.ShowID
@@ -391,7 +423,14 @@ func tickLater(t Track, pos, dur float64) {
 	store.NoteAlias(title, t.ShowID)
 	mu.Lock()
 	defer mu.Unlock()
+	if !done {
+		keepStop(&play{t: t, pos: pos, dur: dur, moved: now()})
+		return
+	}
 	for _, m := range slices.Backward(marks) {
+		if m.op == opPlace && m.t.ShowID == t.ShowID {
+			break // played again since any tick
+		}
 		if m.op == opLibrary || m.t.ShowID != t.ShowID || !m.isAll && !slices.Contains(m.ids, t.VideoID) {
 			continue
 		}
@@ -463,7 +502,7 @@ func Library(t Track, in bool) {
 	ids := append([]string{t.ShowID, knownImdb(t.ShowID)}, store.Aliases(t.ShowID)...)
 	slices.Sort(ids)
 	for _, id := range slices.Compact(ids) {
-		if id != acc && inLibrary(id) {
+		if id != acc && (inLibrary(id) || favWaits(id)) {
 			queue(mark{t: Track{ShowID: id, VideoID: id, Name: t.Name, Type: t.Type}, isAll: true, op: opLibrary, exact: true})
 		}
 	}
@@ -482,6 +521,14 @@ func pending(id string) bool {
 	defer mu.Unlock()
 	same := func(m mark) bool { return m.t.ShowID == id }
 	return slices.ContainsFunc(flying, same) || slices.ContainsFunc(marks, same)
+}
+
+// favWaits reports a favourite still to go up under id.
+func favWaits(id string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	is := func(m mark) bool { return m.op == opLibrary && m.on && m.t.ShowID == id }
+	return slices.ContainsFunc(flying, is) || slices.ContainsFunc(marks, is)
 }
 
 // WipeAll clears the watch history of every title on the account, a
@@ -540,11 +587,12 @@ func wipeBatch(key string, ids []string) error {
 			continue
 		}
 		s := &it.st
-		if noTicks(deref(s.Watched)) && s.TimeOffset == 0 && s.TimesWatched == 0 && s.FlaggedWatched == 0 {
+		if noTicks(deref(s.Watched)) && s.TimeOffset == 0 && s.TimesWatched == 0 && s.FlaggedWatched == 0 && !it.opened() {
 			continue // nothing to clear
 		}
 		s.Watched = nil
 		s.TimeOffset, s.TimeWatched, s.TimesWatched, s.FlaggedWatched = 0, 0, 0, 0
+		it.close()
 		b, err := it.encode(at)
 		if err == nil {
 			out = append(out, b)
@@ -562,15 +610,21 @@ func queue(m mark) {
 	if Current().Key == "" {
 		return
 	}
+	for _, c := range append(copies(m), m) {
+		enqueue(c)
+	}
+}
+
+func enqueue(m mark) {
 	title := m.t.ShowID
 	switch {
 	case m.exact:
-	case Kitsu.Load():
+	case onKitsu(m.t):
 		if groups := byKitsu(m.t.Videos, m.ids); groups != nil {
 			for _, ids := range groups {
 				n := m
 				n.ids, n.t.VideoID = ids, ids[0]
-				queue(n)
+				enqueue(n)
 			}
 			return
 		}
@@ -587,6 +641,9 @@ func queue(m mark) {
 		return
 	}
 	store.NoteAlias(title, m.t.ShowID)
+	if m.op == opLibrary && m.on {
+		store.NoteFav(title, m.t.ShowID)
+	}
 	m.made = now()
 	mu.Lock()
 	if m.takes() {
@@ -597,6 +654,19 @@ func queue(m mark) {
 				p.off, p.dirty, p.due = true, false, false
 			}
 			p.gone = hit && p.final
+			return p.gone
+		})
+	}
+	if m.op == opMark && m.on {
+		// Stopping, or a stop still to go up, would put its place back.
+		plays = slices.DeleteFunc(plays, func(p *play) bool {
+			if p.t.ShowID != m.t.ShowID || !m.isAll && !slices.Contains(m.ids, p.t.VideoID) || p.finished || store.IsWatchedAt(p.pos, p.dur) {
+				return false
+			}
+			if !p.final {
+				p.off, p.dirty, p.due = true, false, false
+			}
+			p.gone = p.final
 			return p.gone
 		})
 	}
@@ -650,11 +720,7 @@ func Flush(d time.Duration) {
 		return
 	}
 	plays = slices.DeleteFunc(plays, func(p *play) bool {
-		n := len(marks)
-		if p.final {
-			keepTick(p)
-		}
-		return len(marks) > n
+		return p.final && keepStop(p)
 	})
 }
 
@@ -689,7 +755,7 @@ func sendOne() (more bool, failed error) {
 		if key != "" {
 			for _, p := range plays {
 				if p.final {
-					keepTick(p)
+					keepStop(p)
 				}
 			}
 		}
@@ -850,8 +916,10 @@ func sendOne() (more bool, failed error) {
 	}
 	if err == nil && took != nil {
 		// Newer progress is up: an older stop's retry would undo it.
+		newer := false
 		plays = slices.DeleteFunc(plays, func(q *play) bool {
-			old := q != took && q.t.ShowID == show && q.tries > 0
+			newer = newer || q == took
+			old := !newer && q.t.ShowID == show && q.tries > 0
 			if old && q.t.VideoID != p.t.VideoID {
 				keepTick(q)
 			}
@@ -876,7 +944,7 @@ func sendOne() (more bool, failed error) {
 	} else if took != nil && (p.final || took.final && !took.due) {
 		// A stopped file is done once it has gone up, or given up on.
 		if err != nil && !took.gone {
-			keepTick(took)
+			keepStop(took)
 		}
 		for i, q := range plays {
 			if q == took {
@@ -897,6 +965,22 @@ func keepTick(p *play) {
 	}
 	marks = append(marks, tickOf(*p))
 	savePending()
+}
+
+// keepStop is keepTick, or leaves the place of one stopped part way. It
+// reports whether anything waits now. Callers hold mu.
+func keepStop(p *play) bool {
+	if p.finished || store.IsWatchedAt(p.pos, p.dur) {
+		keepTick(p)
+		return true
+	}
+	if p.pos <= 0 || p.off {
+		return false
+	}
+	marks = slices.DeleteFunc(marks, func(m mark) bool { return m.op == opPlace && m.t.ShowID == p.t.ShowID })
+	marks = append(marks, mark{t: p.t, ids: []string{p.t.VideoID}, on: true, exact: true, op: opPlace, made: p.moved, at: p.at, tries: p.tries, pos: p.pos, dur: p.dur})
+	savePending()
+	return true
 }
 
 func tickOf(p play) mark {
@@ -1098,6 +1182,23 @@ func (it *item) video() string {
 	return *it.st.VideoID
 }
 
+// opened reports a library with a file opened, which is in history for that
+// alone.
+func (it *item) opened() bool { return it.onFile() && Handles("other", it.head.ID) }
+
+func (it *item) onFile() bool {
+	h := it.head
+	return h.Type != "movie" && h.Type != "series" && !Syncable(h.ID) && it.video() != "" && it.video() != h.ID
+}
+
+// close forgets which file of a library was opened, or it would come back.
+// The addons may not have loaded yet.
+func (it *item) close() {
+	if it.onFile() {
+		it.st.VideoID = nil
+	}
+}
+
 // unplayed reports a title only added to the Library. Stremio's lastWatched is
 // then when it was added.
 func (it *item) unplayed() bool {
@@ -1182,7 +1283,7 @@ func applyPlay(raw []byte, p play, at time.Time) ([]byte, error) {
 	s.OverallTimeWatched += ms
 	s.TimeOffset = p.pos * 1000
 	s.Duration = p.dur * 1000
-	s.LastWatched = str(stamp(at))
+	s.LastWatched = str(stamp(it.watchedAt(p, at)))
 	// Played but not in the Library: Continue Watching only.
 	it.head.Temp = it.head.Temp || it.head.Removed
 
@@ -1205,6 +1306,22 @@ func applyPlay(raw []byte, p play, at time.Time) ([]byte, error) {
 		}
 	}
 	return it.encode(at)
+}
+
+// watchedAt is when p was last watched. A stop can go up long after, and
+// dated then it would look newer than what was watched since, here or there.
+func (it *item) watchedAt(p play, at time.Time) time.Time {
+	if p.moved.IsZero() || p.moved.After(at) {
+		return at
+	}
+	old, err := time.Parse(time.RFC3339, deref(it.st.LastWatched))
+	switch {
+	case err != nil || !old.After(p.moved):
+		return p.moved
+	case old.After(at): // a wrong clock
+		return at
+	}
+	return old
 }
 
 // undeleted is what's left to do of ms: not a delete that is outdated, nor the
@@ -1246,6 +1363,21 @@ func (m mark) outdated(raw []byte) bool {
 	t, err := time.Parse(time.RFC3339, deref(it.st.LastWatched))
 	return err == nil && t.After(m.made)
 }
+
+// changedAfter reports a change from another device since m was made, for a
+// mark that waited: one sent at once is the newest, whatever the clocks say.
+func (it *item) changedAfter(m mark) bool {
+	t, err := time.Parse(time.RFC3339, it.head.MTime)
+	return err == nil && m.waited() && t.After(m.made) && seenAt(it.head.ID) != t.UnixMilli()
+}
+
+// playedAfter is changedAfter for the title being played, or m sent already.
+func (it *item) playedAfter(m mark) bool {
+	t, err := time.Parse(time.RFC3339, deref(it.st.LastWatched))
+	return err == nil && m.waited() && t.UnixMilli() >= m.made.UnixMilli() && !t.After(now())
+}
+
+func (m mark) waited() bool { return !m.made.IsZero() && now().Sub(m.made) > time.Minute }
 
 // applyMarks makes one title's changes in order, to go up as one. nil when
 // there is nothing to send.
@@ -1294,6 +1426,10 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if m.exact && m.takes() && !m.isAll && len(m.t.Videos) > 0 && !slices.Contains(m.ids, it.video()) &&
+		!slices.ContainsFunc(m.ids, func(id string) bool { return it.ticked(m.t, id) }) {
+		return nil, nil // another copy of the title, without any of it
+	}
 	if m.op == opLibrary || m.op == opForget || !m.on && m.op != opWipe {
 		at = quiet(it, at)
 	}
@@ -1308,18 +1444,42 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 			s.Watched = nil
 		}
 		s.TimeOffset, s.TimeWatched, s.TimesWatched, s.FlaggedWatched = 0, 0, 0, 0
+		it.close()
 		return it.encode(at)
 	case m.op == opForget:
 		it.setBits(m.t, m.ids, false)
 		if slices.Contains(m.ids, it.video()) {
 			s.TimeOffset, s.TimeWatched, s.FlaggedWatched = 0, 0, 0
+			it.close()
 		}
 		return it.encode(at)
+	case m.op == opPlace:
+		// Watched, deleted or played on elsewhere since: that is newer.
+		video := m.ids[0]
+		done := s.TimesWatched > 0
+		if m.t.Type != "movie" {
+			done = it.ticked(m.t, video)
+		}
+		gone := s.TimeOffset == 0 && s.TimesWatched == 0 && noTicks(deref(s.Watched)) && it.video() != ""
+		if it.playedAfter(m) || (done || gone) && it.changedAfter(m) {
+			return nil, nil
+		}
+		it.resume(video, m.pos, m.dur)
+		if old, err := time.Parse(time.RFC3339, deref(s.LastWatched)); err != nil || m.made.After(old) {
+			s.LastWatched = str(stamp(m.made))
+		}
+		return it.encode(m.made)
 	case m.isAll:
 		if m.on {
 			s.TimesWatched++
-			s.LastWatched = str(stamp(at))
-			s.TimeOffset = 0
+			if !it.playedAfter(m) {
+				w := at
+				if m.waited() {
+					w = m.made
+				}
+				s.LastWatched = str(stamp(w))
+				s.TimeOffset = 0
+			}
 		} else {
 			// Core keeps flaggedWatched, but other apps read it as watched. With
 			// the time played left in, core would tick it at the next play.
@@ -1367,7 +1527,9 @@ func applyMark(raw []byte, m mark, at time.Time) ([]byte, error) {
 				s.LastWatched = str(stamp(r))
 			}
 		}
-		if cur := it.video(); slices.Contains(m.ids, cur) {
+		if cur := it.video(); s.TimeOffset > 1 && it.playedAfter(m) {
+			// Being watched since on another device: that place is newer.
+		} else if slices.Contains(m.ids, cur) {
 			next := m.t.Next
 			if len(m.ids) > 1 || it.ticked(m.t, next) {
 				next = it.firstUnwatched(m.t, cur, at)

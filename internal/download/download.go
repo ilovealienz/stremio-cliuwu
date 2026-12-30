@@ -121,6 +121,12 @@ type Download struct {
 	State  State
 	Err    error
 	Resume bool // picked up from a partial file
+
+	Waiting bool // queued again after a lost connection
+	after   time.Time
+	tries   int   // since it last got further
+	cuts    int   // those where the server answered
+	best    int64 // the furthest it got
 }
 
 func (d Download) Frac() float64 {
@@ -536,6 +542,7 @@ func (d *Downloader) Add(label, url, path string, src Source) (string, bool) {
 			it.Label = label
 		}
 		it.State, it.Err, it.Speed = Queued, nil, 0
+		it.fresh()
 
 		// Read anything the return value needs while the lock is still held.
 		queued := it.Label
@@ -634,7 +641,7 @@ func (d *Downloader) Scan(root string) int {
 	return found
 }
 
-// Resume re-queues a stopped or failed download.
+// Resume re-queues a stopped or failed download, or tries a waiting one now.
 func (d *Downloader) Resume(id int) bool {
 	d.mu.Lock()
 	var start, found bool
@@ -642,12 +649,13 @@ func (d *Downloader) Resume(id int) bool {
 		if it.ID != id {
 			continue
 		}
-		if it.State != Cancelled && it.State != Failed {
+		if it.State != Cancelled && it.State != Failed && !(it.State == Queued && it.Waiting) {
 			d.mu.Unlock()
 			return false
 		}
 		found = true
 		it.State, it.Err = Queued, nil
+		it.fresh()
 		start = !d.running
 		if start {
 			d.running = true
@@ -810,31 +818,45 @@ func (d *Downloader) Clear() int {
 	return gone
 }
 
-func (d *Downloader) next() *Download {
+// next is the download to start now. With none yet, more tells whether one
+// waits to try again.
+func (d *Downloader) next() (dl *Download, more bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	for _, it := range d.items {
-		if it.State == Queued {
-			it.State = Active
-			return it
+		if it.State != Queued {
+			continue
 		}
+		if more = true; time.Now().Before(it.after) {
+			if it.tries <= holds {
+				return nil, true
+			}
+			continue
+		}
+		it.State, it.Waiting = Active, false
+		return it, true
 	}
-	d.running = false
-	return nil
+	d.running = more
+	return nil, more
 }
 
 func (d *Downloader) worker() {
 	for {
-		dl := d.next()
-		if dl == nil {
+		dl, more := d.next()
+		if dl == nil && !more {
 			return
+		}
+		if dl == nil {
+			time.Sleep(retryPoll)
+			continue
 		}
 
 		err := d.fetch(dl)
 		if errors.Is(err, syscall.ENOSPC) {
 			err = errDiskFull // its own text starts with the long path
 		}
+		got := err      // CleanText drops what kind it is
 		if err != nil { // can quote what the server said
 			if s := stremio.CleanText(err.Error()); s != err.Error() {
 				err = errors.New(s)
@@ -853,6 +875,7 @@ func (d *Downloader) worker() {
 		switch {
 		case cancelled:
 			dl.State = Cancelled
+		case !removed && d.again(dl, got):
 		case err != nil:
 			dl.State, dl.Err = Failed, err
 		default:
@@ -865,7 +888,7 @@ func (d *Downloader) worker() {
 			deleteFiles(purge)
 		}
 		d.save()
-		if state != Cancelled {
+		if state != Cancelled && state != Queued {
 			d.emit(DoneMsg{Label: label, Err: err})
 		}
 		d.emit(TickMsg{})
@@ -938,7 +961,7 @@ func (d *Downloader) fetch(dl *Download) error {
 
 	res, err := downloadClient.Do(req)
 	if err != nil {
-		return linkErr(err)
+		return lost(err)
 	}
 	defer res.Body.Close()
 
@@ -1040,8 +1063,8 @@ func (d *Downloader) fetch(dl *Download) error {
 	}
 	d.mu.Unlock()
 	if want > 0 && got < want {
-		return fmt.Errorf("connection ended early at %s of %s — enter to resume",
-			FmtBytes(got), FmtBytes(want))
+		return lostErr{fmt.Errorf("connection ended early at %s of %s — enter to resume",
+			FmtBytes(got), FmtBytes(want)), false}
 	}
 
 	if dl.isClip(got) {
@@ -1151,15 +1174,15 @@ func (d *Downloader) copy(dl *Download, dst io.Writer, src io.Reader) error {
 			stopped := d.cancel[dl.ID]
 			d.mu.Unlock()
 			if stalled.Load() && !stopped {
-				return errStalled
+				return lostErr{errStalled, false}
 			}
 			if stopped || errors.Is(rerr, context.Canceled) {
 				return errStopped
 			}
 			if rerr == io.ErrUnexpectedEOF {
-				return errors.New("the connection was cut off — enter to try again")
+				rerr = errors.New("the connection was cut off — enter to try again")
 			}
-			return rerr
+			return lostErr{rerr, false}
 		}
 	}
 }

@@ -27,6 +27,8 @@ type profileAPI struct {
 
 	newPIN string         // deez has been given this one
 	drops  map[string]int // how many calls of each method fail
+
+	ended map[string]bool // keys no longer taken
 }
 
 func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -54,6 +56,9 @@ func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		return u
 	}
 	who := f.keys[b.AuthKey]
+	if f.ended[b.AuthKey] && !strings.HasSuffix(r.URL.Path, "/logout") {
+		who = ""
+	}
 	switch p := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]; {
 	case p == "create":
 		reply(map[string]any{"code": "AB12", "link": "https://link.stremio.com/AB12"})
@@ -62,6 +67,7 @@ func (f *profileAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		reply(map[string]any{"authKey": "linked"})
 	case p == "login":
 		f.keys["pw"] = "main"
+		delete(f.ended, "pw")
 		reply(map[string]any{"authKey": "pw", "user": user("main")})
 	case f.drops[p] > 0:
 		f.drops[p]--
@@ -277,6 +283,45 @@ func TestSwitchProfileRow(t *testing.T) {
 	onlyFilm(t, "main")
 }
 
+// What was watched signed out is offered to the main profile when another was
+// picked at sign-in, and a profile never opened here is read in with auto
+// sync off.
+func TestSwitchToUnsynced(t *testing.T) {
+	r, _ := profileApp(t)
+	store.SetWatchedByEpisode(store.HistoryEntry{ID: "tt9001", VideoID: "tt9001", Name: "Mine", Type: "movie", Source: "movie"}, true)
+	r.keys("c")
+	r.row("sign in")
+	r.waitView("AB12")
+	r.password()
+	r.pickProfile(1)
+	r.waitView("watching as deez")
+	r.waitTitles()
+	onlyFilm(t, "deez")
+
+	r.row("auto sync")
+	r.row("switch profile")
+	r.waitView("kid")
+	r.pickProfile(0)
+	r.waitView("send this device's history and favourites (2 titles)")
+	r.keys("n")
+	r.settle()
+
+	// Once is enough.
+	r.row("switch profile")
+	r.waitView("kid")
+	r.pickProfile(1)
+	r.waitView("watching as deez")
+	r.settle()
+	r.row("switch profile")
+	r.waitView("kid")
+	r.pickProfile(0)
+	r.waitView("watching as Master Profile")
+	r.settle()
+	if strings.Contains(r.view(), "send this") {
+		t.Error("asked again")
+	}
+}
+
 func TestSwitchRefused(t *testing.T) {
 	r, f := profileApp(t)
 	f.locked = true
@@ -298,7 +343,7 @@ func TestSwitchRefused(t *testing.T) {
 	writing.Add(1)
 	r.drain()
 	s := r.a.top().(*profilesScreen)
-	if s.blocked() == "" {
+	if blocked() == "" {
 		t.Error("a switch doesn't wait for a delete on the account")
 	}
 	writing.Add(-1)
@@ -420,7 +465,7 @@ func TestDeleteStaysWithProfile(t *testing.T) {
 	account.SetManual(true) // what is queued stays queued
 	t.Cleanup(func() { account.SetManual(false) })
 	forgetEpisode(store.HistoryEntry{ID: "tt0903747", VideoID: "tt0903747:1:1", Type: "series", Season: 1, Episode: 1}, ctx.addons)
-	if newProfilesScreen(account.Current(), false).blocked() == "" {
+	if blocked() == "" {
 		t.Error("a switch doesn't wait for it")
 	}
 	account.SignOut(false)

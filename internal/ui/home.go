@@ -414,7 +414,7 @@ func resumeScreen(e store.HistoryEntry) screen {
 
 	if e.Type == "series" && !e.IsFilm() {
 		s := newSeasonScreen(m, e.Season)
-		s.autoOpen, s.autoEpisode = true, e.Episode
+		s.autoOpen, s.autoEpisode, s.autoVideo = true, e.Episode, e.VideoID
 		s.autoResume = e.Position
 		return s
 	}

@@ -53,6 +53,9 @@ type epState struct {
 	T int64   `json:"t,omitempty"` // last touched, unix seconds
 	K int64   `json:"k,omitempty"` // when it was watched, if touched since
 	O bool    `json:"o,omitempty"` // ticked, or played if not watched, signed out of its title's account, and not sent since
+	N bool    `json:"n,omitempty"` // numbered as its kitsu part, whose show hadn't loaded: see Whole
+
+	next int64 // T, if that is only from being next to watch on the account
 }
 
 // tickedAt is when it was watched.
@@ -85,6 +88,7 @@ type showState struct {
 	// The Stremio account's watched episodes, kept as it sent them until
 	// the episode list is loaded to read them, and when it sent them.
 	RemoteBits string `json:"rb,omitempty"`
+	RemoteKey  string `json:"rk,omitempty"` // the item it is from, if it doesn't say
 	RemoteAt   int64  `json:"ra,omitempty"`
 
 	// Fields of other account items, as an anime the account has under its
@@ -106,6 +110,7 @@ type showState struct {
 type remoteField struct {
 	F  string `json:"f"`
 	At int64  `json:"a"`
+	K  string `json:"k,omitempty"` // see RemoteKey
 }
 
 // recentEntry is one line of the history screen.
@@ -122,6 +127,8 @@ type recentEntry struct {
 	Total   int    `json:"n,omitempty"` // episodes in that season
 	At      int64  `json:"at"`
 	Ticked  bool   `json:"k,omitempty"` // only here because it was ticked, never opened
+	Left    bool   `json:"l,omitempty"` // of a show taken out of the Library: no place to go on from
+	Off     bool   `json:"x,omitempty"` // the show's or film's place was taken away on the account since
 
 	// What follows this episode, recorded at play time.
 	//
@@ -143,9 +150,13 @@ type historyFile struct {
 	Recent  []recentEntry         `json:"recent"`
 
 	// When titles ("id") and episodes ("id s:e") were deleted, and when it
-	// was all cleared, so a pull doesn't bring back what is older.
-	Gone    map[string]int64 `json:"gone,omitempty"`
-	Cleared int64            `json:"cleared,omitempty"`
+	// was all cleared, so a pull doesn't bring back what is older. These are
+	// the ones made signed out; By has each account's own.
+	Gone    map[string]int64   `json:"gone,omitempty"`
+	Cleared int64              `json:"cleared,omitempty"`
+	By      map[string]deletes `json:"by,omitempty"`
+
+	Since map[string]int64 `json:"since,omitempty"` // when each account was first synced here
 
 	// The account was pulled into this file. A version from before accounts
 	// drops this on saving, along with ticks not read yet. Renamed once, as
@@ -153,6 +164,10 @@ type historyFile struct {
 	Synced bool `json:"synced2,omitempty"`
 
 	Stamp int64 `json:"stamp,omitempty"` // see Stamp
+
+	// showState.Also for favourites with no history under their own id, such
+	// as after clearing it: the account can have one under another id.
+	FavAlso map[string][]string `json:"fav_also,omitempty"`
 }
 
 // ── In-memory store ───────────────────────────────────────────────────────────
@@ -169,7 +184,8 @@ type historyStore struct {
 	data    historyFile
 
 	byVideo map[string]epRef
-	orders  map[string]bool // see NoteOrder
+	orders  map[string]bool   // see NoteOrder
+	same    map[string]string // see NoteSame
 	loaded  bool
 	dirty   bool
 	pending bool // a flush is already scheduled
@@ -216,6 +232,9 @@ func (h *historyStore) load() {
 	if h.data.Shows == nil {
 		h.data.Shows = map[string]*showState{}
 	}
+	if h.unclaimed() {
+		h.claim(curOwner(), 0)
+	}
 	h.reindex()
 }
 
@@ -255,7 +274,10 @@ func (h *historyStore) show(id string, m stremio.Meta) *showState {
 		h.data.Shows[id] = sh
 		if h.orders[id] {
 			sh.Also = []string{id}
+		} else {
+			sh.Also = h.data.FavAlso[id]
 		}
+		delete(h.data.FavAlso, id)
 	}
 	sh.changed()
 	if sh.Eps == nil {
@@ -450,7 +472,7 @@ func AddHistory(e HistoryEntry, maxEntries int) {
 
 	key := epKey(e.Season, e.Episode)
 	if sh.Eps[key] == nil {
-		sh.Eps[key] = &epState{}
+		sh.Eps[key] = &epState{N: e.Part}
 	}
 	sh.Eps[key].touch(now)
 	if e := sh.Eps[key]; sh.changed() && !e.W {
@@ -563,7 +585,7 @@ func SetWatchedByEpisode(e HistoryEntry, watched bool) {
 		if !watched {
 			return // nothing recorded, nothing to unmark
 		}
-		st = &epState{}
+		st = &epState{N: e.Part}
 		sh.Eps[key] = st
 	}
 
@@ -627,7 +649,7 @@ func SetSeasonWatched(show stremio.Meta, season int, eps, all []stremio.Video, w
 			if !watched {
 				continue
 			}
-			st = &epState{}
+			st = &epState{N: v.Part}
 			sh.Eps[key] = st
 		}
 
@@ -715,6 +737,8 @@ func (h *historyStore) recentEntries() HistoryList {
 			Name: sh.Name, ID: r.ShowID, Type: sh.Type, Source: sh.Source, Year: sh.Year,
 			Season: r.Season, Episode: r.Episode, VideoID: r.VideoID, EpTitle: r.EpTitle,
 			Base:         sh.Base,
+			Off:          r.Off,
+			Left:         r.Left,
 			EpisodeTotal: r.Total, WatchedAt: time.Unix(r.At, 0),
 			NextVideoID: r.NextVideoID, NextSeason: r.NextSeason,
 			NextEpisode: r.NextEpisode, NextTitle: r.NextTitle,
@@ -785,6 +809,7 @@ func ClearShow(id string) {
 	defer hist.mu.Unlock()
 	hist.load()
 
+	hist.keepAlso(id)
 	delete(hist.data.Shows, id)
 	hist.gone(id, time.Now().Unix())
 
@@ -809,6 +834,25 @@ func (h *historyStore) showInRecent(id string) bool {
 		}
 	}
 	return false
+}
+
+// keepAlso remembers the account's other ids of title id, about to be cleared
+// ("" for every title), if it is a favourite. Callers hold the lock.
+func (h *historyStore) keepAlso(id string) {
+	kept := map[string][]string{}
+	for _, f := range LoadFavs().Items {
+		if f.Season != 0 {
+			continue
+		}
+		also := h.data.FavAlso[f.ID]
+		if sh := h.data.Shows[f.ID]; sh != nil && (id == "" || id == f.ID) && !h.isOrder(f.ID) {
+			also = sh.Also
+		}
+		if len(also) > 0 {
+			kept[f.ID] = also
+		}
+	}
+	h.data.FavAlso = kept
 }
 
 // ClearHistoryEntry forgets one episode: the history row, the watched flag
@@ -847,6 +891,7 @@ func ClearHistoryEntry(e HistoryEntry) {
 		// complaint — so removing the show one row too early would take
 		// unrelated rows down with it and look like they were never there.
 		if len(sh.Eps) == 0 && sh.RemoteBits == "" && !hist.showInRecent(r.ShowID) {
+			hist.keepAlso(r.ShowID)
 			delete(hist.data.Shows, r.ShowID)
 		}
 	}
@@ -863,7 +908,15 @@ func ClearAllHistory() {
 	defer hist.mu.Unlock()
 	hist.load()
 
-	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Cleared: time.Now().Unix(), Stamp: hist.data.Stamp}
+	hist.keepAlso("")
+	old, now := hist.data, time.Now().Unix()
+	hist.data = historyFile{Version: historyVer, Shows: map[string]*showState{}, Stamp: old.Stamp,
+		Cleared: old.Cleared, Gone: old.Gone, By: old.By, Since: old.Since, FavAlso: old.FavAlso}
+	if o := curOwner(); o != "" {
+		hist.data.setBy(o, deletes{Cleared: now})
+	} else {
+		hist.data.Cleared, hist.data.Gone = now, nil
+	}
 	hist.byVideo = map[string]epRef{}
 	hist.touch()
 }
@@ -872,21 +925,80 @@ func ClearAllHistory() {
 // items after a year too.
 const goneFor = 365 * 24 * 3600
 
-func (h *historyStore) gone(key string, at int64) {
-	if h.data.Gone == nil {
-		h.data.Gone = map[string]int64{}
-	}
-	for k, t := range h.data.Gone {
-		if at-t > goneFor {
-			delete(h.data.Gone, k)
-		}
-	}
-	h.data.Gone[key] = at
+// deletes is what was deleted here while signed in to one account.
+type deletes struct {
+	Gone    map[string]int64 `json:"gone,omitempty"`
+	Cleared int64            `json:"cleared,omitempty"`
 }
 
-// deleted reports whether key was deleted here at or after at.
+func (f *historyFile) setBy(acc string, d deletes) {
+	if f.By == nil {
+		f.By = map[string]deletes{}
+	}
+	f.By[acc] = d
+}
+
+func (h *historyStore) gone(key string, at int64) {
+	o := curOwner()
+	m := h.data.Gone
+	if o != "" {
+		m = h.data.By[o].Gone
+	}
+	if m == nil {
+		m = map[string]int64{}
+	}
+	for k, t := range m {
+		if at-t > goneFor {
+			delete(m, k)
+		}
+	}
+	m[key] = at
+	if o != "" {
+		h.data.setBy(o, deletes{m, h.data.By[o].Cleared})
+	} else {
+		h.data.Gone = m
+	}
+}
+
+// deleted reports whether key was deleted here at or after at, by the account
+// signed in, or signed out once that account had been synced here. Another
+// account's deletes, and those from before any, don't hide what this one has.
 func (h *historyStore) deleted(key string, at int64) bool {
-	return at <= h.data.Cleared || at <= h.data.Gone[key]
+	if at <= 0 {
+		return true
+	}
+	o := curOwner()
+	if d := h.data.By[o]; at <= d.Cleared || at <= d.Gone[key] {
+		return true
+	}
+	out := max(h.data.Cleared, h.data.Gone[key])
+	return at <= out && h.syncedBy(o, out)
+}
+
+// syncedBy reports whether an account had been synced here at a time.
+func (h *historyStore) syncedBy(acc string, at int64) bool {
+	since, ok := h.data.Since[acc]
+	return acc == "" || ok && at >= since || h.unclaimed()
+}
+
+// unclaimed is a history synced before it was noted by whom.
+func (h *historyStore) unclaimed() bool {
+	return len(h.data.Since) == 0 && (h.data.Stamp > 0 || h.data.Stamp == 0 && h.data.Synced)
+}
+
+// claim notes that acc is synced here from at on.
+func (h *historyStore) claim(acc string, at int64) {
+	if _, ok := h.data.Since[acc]; ok || acc == "" {
+		return
+	}
+	if h.unclaimed() {
+		at = 0
+	}
+	if h.data.Since == nil {
+		h.data.Since = map[string]int64{}
+	}
+	h.data.Since[acc] = at
+	h.touch()
 }
 
 // ── Continue watching ─────────────────────────────────────────────────────────
@@ -927,6 +1039,14 @@ func ContinueTarget() *ContinueItem {
 
 	inProgressCache = nil
 	inProgressValid.Store(true)
+	items = slices.DeleteFunc(items, func(e HistoryEntry) bool { return e.Left })
+	off := map[string]bool{} // by the latest row
+	for _, e := range items {
+		if _, seen := off[e.ID]; !seen {
+			off[e.ID] = e.Off
+		}
+	}
+	items = slices.DeleteFunc(items, func(e HistoryEntry) bool { return off[e.ID] })
 	if len(items) == 0 {
 		return nil
 	}
@@ -967,11 +1087,11 @@ func ContinueTarget() *ContinueItem {
 			continue
 		}
 		seen[e.ID] = true
-		if inProgress(e) {
+		if inProgress(e) || e.Type == "series" && !e.Watched {
 			inProgressCache = resume(e)
 			return inProgressCache
 		}
-		if !e.Watched || e.Type != "series" || e.NextVideoID == "" {
+		if e.Type != "series" || e.NextVideoID == "" {
 			continue
 		}
 		item, ok := nextUpItem(e, sh, items)
@@ -1096,7 +1216,7 @@ func ContinueList(n int) []ContinueItem {
 		if e.ID == "" || seen[e.ID] {
 			continue // one row per show, at whatever the latest point is
 		}
-		if lastSpecial(e) {
+		if e.Left || lastSpecial(e) {
 			continue
 		}
 
@@ -1106,6 +1226,9 @@ func ContinueList(n int) []ContinueItem {
 		}
 
 		switch {
+		case e.Off:
+			seen[e.ID] = true
+
 		case !e.Watched:
 			seen[e.ID] = true
 			out = append(out, ContinueItem{

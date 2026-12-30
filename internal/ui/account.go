@@ -66,12 +66,15 @@ const (
 // maxRenew caps fresh codes on an unattended screen, so it stops polling.
 const maxRenew = 1
 
+// needSignIn is true with an expired sign-in too, which a new one replaces.
+func needSignIn() bool { return account.Current().Key == "" || account.Expired() }
+
 func newAccountScreen() *accountScreen {
 	return &accountScreen{busy: newBusy("")}
 }
 
 func (s *accountScreen) Init() tea.Cmd {
-	if account.Current().Key != "" {
+	if !needSignIn() {
 		s.busy.stop() // nothing to wait for: no code needed
 		return nil
 	}
@@ -81,7 +84,7 @@ func (s *accountScreen) Init() tea.Cmd {
 func (s *accountScreen) Title() string { return "stremio account" }
 
 func (s *accountScreen) Footer() string {
-	if account.Current().Key != "" {
+	if !needSignIn() {
 		return keyHint([2]string{"b/esc", "back"})
 	}
 	return keyHint([2]string{"e", "email and password"}, [2]string{"r", "new code"}, [2]string{"b/esc", "back"})
@@ -99,7 +102,7 @@ func (s *accountScreen) newCode() tea.Cmd {
 
 // resume picks the polling up again after another screen was on top.
 func (s *accountScreen) resume() tea.Cmd {
-	if s.link == nil || account.Current().Key != "" {
+	if s.link == nil || !needSignIn() {
 		return nil
 	}
 	s.id = poster.NewAsyncID()
@@ -113,6 +116,19 @@ func (s *accountScreen) poll() tea.Cmd {
 
 func (s *accountScreen) finish(sess account.Session, err error) tea.Cmd {
 	s.busy.stop()
+	was := account.Current()
+	if err == nil && was.Key != "" {
+		// Someone unknown would be taken for another account, and what waits
+		// for this one dropped.
+		why := blocked()
+		if why == "" && sess.ID == "" {
+			why = "couldn't look up the account, try again"
+		}
+		if why != "" {
+			err = errors.New(why)
+			account.Discard(sess)
+		}
+	}
 	if err == nil {
 		err = account.SignIn(sess)
 	}
@@ -120,7 +136,7 @@ func (s *accountScreen) finish(sess account.Session, err error) tea.Cmd {
 		s.err = err.Error()
 		return nil
 	}
-	return tea.Sequence(pop(), toast("signed in as "+sess.Label()), firstSync())
+	return tea.Sequence(pop(), toast("signed in as "+sess.Label()), syncProfile(newHere(was, sess)))
 }
 
 func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
@@ -189,7 +205,7 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, s.finish(m.s, m.err)
 
 	case tea.KeyMsg:
-		signedIn := account.Current().Key != ""
+		signedIn := !needSignIn()
 		switch m.String() {
 		case "r":
 			if !signedIn {
@@ -230,11 +246,8 @@ func (s *accountScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 func (s *accountScreen) View() string {
 	var b strings.Builder
 	line := func(t string) { b.WriteString("  " + t + "\n") }
-	if sess := account.Current(); sess.Key != "" {
-		line("signed in as " + bold(sess.Label()))
-		if account.Expired() {
-			line(bad("sign-in expired") + grey(" · sign out and in again"))
-		}
+	if !needSignIn() {
+		line("signed in as " + bold(account.Current().Label()))
 		line("")
 		line(grey("what you play here shows in continue watching on stremio"))
 		return b.String()
@@ -360,6 +373,8 @@ type uploadAskMsg struct {
 // history up.
 func firstSync() tea.Cmd {
 	return func() tea.Msg {
+		key := account.Current().Key
+		wholeShows()
 		had := len(store.LocalTitles()) > 0
 		_, err := account.PullNow()
 		if !had { // all of it came from the account
@@ -368,7 +383,9 @@ func firstSync() tea.Cmd {
 			}
 			return pulledMsg{}
 		}
-		key := account.Current().Key
+		if account.Current().Key != key {
+			return pulledMsg{} // signed out meanwhile
+		}
 		titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
 			return !account.Handles(l.Type, l.ID) || !account.Mine(l)
 		})
@@ -378,6 +395,21 @@ func firstSync() tea.Cmd {
 		return pulledMsg{}
 	}
 }
+
+// newHere reports a sign-in to someone else than was, or never synced here.
+// The same one again has nothing to ask: what changed since waits already.
+func newHere(was, to account.Session) bool {
+	return was.Tag() != to.Tag() || askAgain(to)
+}
+
+// askAgain reports that to's history never came here whole, or that the upload
+// was cut short.
+func askAgain(to account.Session) bool {
+	return !store.Synced() || store.NeverSynced() || cutUpload.Load() == to.Tag()
+}
+
+// cutUpload is the tag of the account whose sign-in ran out during the upload.
+var cutUpload atomic.Value
 
 // syncProfile takes in a profile just opened. first is one never synced here,
 // which is done whatever the setting.
@@ -392,10 +424,11 @@ func syncProfile(first bool) tea.Cmd {
 }
 
 func askUpload(titles []store.Local, key string) tea.Cmd {
+	cutUpload.Store("")
 	msg := fmt.Sprintf("send this device's history and favourites (%d titles) to your stremio account? nothing there is removed.", len(titles))
-	return push(newChoice("stremio account", msg, "upload", "not now", func() tea.Cmd {
-		addons := ctx.addons
-		if account.Current().Key != key {
+	c := newChoice("stremio account", msg, "upload", "not now", func() tea.Cmd {
+		addons, who := ctx.addons, account.Current()
+		if who.Key != key {
 			return nil
 		}
 		return tea.Batch(toast("uploading…"), func() tea.Msg {
@@ -403,12 +436,17 @@ func askUpload(titles []store.Local, key string) tea.Cmd {
 				defer syncing.Store(false)
 			}
 			n, err := account.Upload(titles, episodesFrom(addons))
+			if errors.Is(err, account.ErrSession) {
+				cutUpload.Store(who.Tag())
+			}
 			if err != nil {
 				return toastMsg{text: "stremio: " + err.Error(), isErr: true}
 			}
 			return toastMsg{text: fmt.Sprintf("uploaded %d titles to stremio", n)}
 		})
-	}, nil))
+	}, nil)
+	c.asked = time.Now()
+	return push(c)
 }
 
 type syncedMsg struct {
@@ -428,17 +466,21 @@ func startSync() tea.Cmd {
 	if syncing.Swap(true) {
 		return nil
 	}
-	addons := ctx.addons
+	addons, key := ctx.addons, account.Current().Key
 	return func() tea.Msg {
-		in, out, err := syncNow(addons, false)
+		in, out, err := syncNow(addons, key, false)
 		return syncedMsg{in, out, err}
 	}
 }
 
 // syncNow syncs now. own leaves out what was watched signed out, which may be
-// someone else's, or not wanted on the account.
-func syncNow(addons []stremio.Addon, own bool) (in, out int, err error) {
+// someone else's, or not wanted on the account. key is who it's for.
+func syncNow(addons []stremio.Addon, key string, own bool) (in, out int, err error) {
 	account.Identify(true) // before the titles are read, as it can change their tags
+	wholeShows()
+	if account.Current().Key != key {
+		return 0, 0, account.ErrSession // someone else signed in meanwhile
+	}
 	tag := account.Current().Tag()
 	titles := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool {
 		return !account.Handles(l.Type, l.ID) || own && (l.Acc != tag || l.Out > 0 || !l.Synced && l.At > 0)
@@ -446,9 +488,31 @@ func syncNow(addons []stremio.Addon, own bool) (in, out int, err error) {
 	return account.SyncNow(titles, episodesFrom(addons))
 }
 
+// wholeShows has history number the anime parts watched while their show
+// didn't load, before it goes up. It gives up once an addon keeps failing.
+func wholeShows() {
+	down := 0
+	for _, id := range store.PartIDs() {
+		videos := animeEpisodes(id)
+		if len(videos) == 0 || videos[0].Part {
+			if down++; down == 3 {
+				return
+			}
+		}
+		store.Whole(id, videos)
+	}
+}
+
 // episodesFrom looks up a series' episode list for an upload.
 func episodesFrom(addons []stremio.Addon) func(store.Local) []stremio.Video {
 	return func(l store.Local) []stremio.Video {
+		if account.Kitsu.Load() && l.Source == "anime" && strings.HasPrefix(l.ID, "tt") {
+			// Kept so by 0.6.9.6. Cinemeta's list doesn't say which kitsu entry
+			// an episode is of, and it would go under the imdb id.
+			if videos, ok := stremio.KitsuShow(addons, l.ID); ok {
+				return videos
+			}
+		}
 		return stremio.GetSeriesMeta(addons, stremio.Meta{ID: l.ID, Type: l.Type, Name: l.Name, Source: l.Source, Base: l.Base}).Videos
 	}
 }
@@ -477,13 +541,16 @@ func signOut() tea.Cmd {
 				}
 				return tea.Batch(toast("signed out"), func() tea.Msg { return pulledMsg{} })
 			}
-			addons := ctx.addons
+			addons, key := ctx.addons, account.Current().Key
 			writing.Add(1)
 			return tea.Batch(toast("syncing before removing…"), func() tea.Msg {
 				defer writing.Add(-1)
-				_, _, err := syncNow(addons, true)
+				_, _, err := syncNow(addons, key, true)
 				if err != nil || account.Waiting() > 0 {
-					return toastMsg{text: "couldn't sync, so nothing was removed and you're still signed in", isErr: true}
+					return toastMsg{text: account.ErrUnsent.Error(), isErr: true}
+				}
+				if mpvOpen() { // started meanwhile
+					return toastMsg{text: "nothing was removed, " + stopFirst, isErr: true}
 				}
 				if err := account.SignOut(true); err != nil {
 					return toastMsg{text: err.Error(), isErr: true}

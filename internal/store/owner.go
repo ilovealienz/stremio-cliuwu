@@ -52,6 +52,7 @@ func Retag(old, new string) error {
 			hist.touch()
 		}
 	}
+	hist.retag(old, new)
 	fl := LoadFavs()
 	n := 0
 	for i := range fl.Items {
@@ -73,6 +74,33 @@ func Retag(old, new string) error {
 		return err
 	}
 	return hist.Flush()
+}
+
+// retag moves an account's deletes to its new tag.
+func (h *historyStore) retag(old, new string) {
+	if old == "" || new == "" || old == new {
+		return
+	}
+	if at, ok := h.data.Since[old]; ok {
+		if was, ok := h.data.Since[new]; !ok || at < was {
+			h.data.Since[new] = at
+		}
+		delete(h.data.Since, old)
+		h.touch()
+	}
+	if d, ok := h.data.By[old]; ok {
+		to := h.data.By[new]
+		to.Cleared = max(to.Cleared, d.Cleared)
+		if to.Gone == nil {
+			to.Gone = map[string]int64{}
+		}
+		for k, at := range d.Gone {
+			to.Gone[k] = max(to.Gone[k], at)
+		}
+		h.data.By[new] = to
+		delete(h.data.By, old)
+		h.touch()
+	}
 }
 
 // mixed tags a title with history from more than one account: it belongs to
@@ -156,16 +184,29 @@ func DropAccount(tag string, synced func(string) bool) {
 
 // NoteAlias records that the account's item acc is kept here as title id.
 func NoteAlias(id, acc string) {
-	if id == acc {
-		return
-	}
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
 	hist.load()
-	if sh := hist.data.Shows[id]; sh != nil && !slices.Contains(sh.Also, acc) {
+	id = hist.alias(id) // the whole show's screen goes by its imdb id
+	if sh := hist.data.Shows[id]; sh != nil && id != acc && !slices.Contains(sh.Also, acc) {
 		sh.Also = append(sh.Also, acc)
 		hist.touch()
 	}
+}
+
+// NoteFav is NoteAlias for favourite id, which may have no history here.
+func NoteFav(id, acc string) {
+	hist.mu.Lock()
+	defer hist.mu.Unlock()
+	hist.load()
+	if id == acc || hist.data.Shows[id] != nil || slices.Contains(hist.data.FavAlso[id], acc) {
+		return
+	}
+	if hist.data.FavAlso == nil {
+		hist.data.FavAlso = map[string][]string{}
+	}
+	hist.data.FavAlso[id] = append(hist.data.FavAlso[id], acc)
+	hist.touch()
 }
 
 // Aliases are the other account items kept as title id.
@@ -173,7 +214,11 @@ func Aliases(id string) []string {
 	hist.mu.Lock()
 	defer hist.mu.Unlock()
 	hist.load()
-	if sh := hist.data.Shows[id]; sh != nil && !hist.isOrder(id) { // one from before it was known as one is wrong
+	sh := hist.data.Shows[id]
+	switch {
+	case sh == nil:
+		return slices.Clone(hist.data.FavAlso[id])
+	case !hist.isOrder(id): // one from before it was known as one is wrong
 		return slices.Clone(sh.Also)
 	}
 	return nil

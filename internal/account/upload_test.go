@@ -139,9 +139,68 @@ func TestSyncNowSkipsUnchanged(t *testing.T) {
 	f := setup(t)
 	newer := time.Unix(1<<40/1000, 0).UTC().Format("2006-01-02T15:04:05.000Z")
 	f.items["tt66"] = accItem("tt66", "movie", newer, `{"timeOffset":42000,"duration":5400000,"video_id":"tt66","timesWatched":1}`)
-	upload([]store.Local{{ID: "tt66", Name: "Film", Type: "movie", At: 3000, MovieWatched: true}}, nil, map[string]int64{"tt66": 1000}, false)
+	upload(Current(), []store.Local{{ID: "tt66", Name: "Film", Type: "movie", At: 3000, MovieWatched: true}}, nil, map[string]int64{"tt66": 1000}, false)
 	if f.putCount() != 0 {
 		t.Error("an unchanged title was written")
+	}
+}
+
+// A tick or untick made by hand is on the account once it went up. Sync now
+// doesn't send the title again only for its date. It does for what is newer
+// here than there: without its time on the item, an untick made elsewhere since
+// would look older than the tick.
+func TestSyncNowSkipsTicksSent(t *testing.T) {
+	vs := []stremio.Video{{ID: "tt67:1:1", Season: 1, Episode: 1}, {ID: "tt67:1:2", Season: 1, Episode: 2}, {ID: "tt67:1:3", Season: 1, Episode: 3}}
+	ep := func(n int) store.HistoryEntry {
+		return store.HistoryEntry{ID: "tt67", Name: "Show", Type: "series", Season: 1, Episode: n, VideoID: vs[n-1].ID}
+	}
+	for _, c := range []struct {
+		name string
+		do   func()
+		w    []bool // on the account
+		want int
+	}{
+		{"one unticked", func() { store.SetWatchedByEpisode(ep(1), false) }, []bool{false, true, true}, 0},
+		{"ticked again", func() { store.SetWatchedByEpisode(ep(1), true) }, []bool{true, true, true}, 1},
+		{"played again", func() {
+			store.AddHistory(ep(3), 0)
+			store.UpdatePosition("tt67:1:3", 1430, 1440)
+		}, []bool{true, true, true}, 1},
+		{"opened again", func() { store.AddHistory(ep(3), 0) }, []bool{true, true, true}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := setup(t)
+			store.ClearAllHistory()
+			t.Cleanup(store.ClearAllHistory)
+			store.SetSeasonWatched(stremio.Meta{ID: "tt67", Name: "Show", Type: "series"}, 1, vs, vs, true)
+			mt := time.Now() // the season went up
+			f.items["tt67"] = accItem("tt67", "series", iso(mt), `{"lastWatched":"`+iso(mt.Add(-time.Hour))+`","video_id":"tt67:1:3","watched":"`+encodeWatched(c.w, episodeIDs(vs))+`"}`)
+			time.Sleep(1100 * time.Millisecond) // history counts in seconds
+			c.do()
+			mine := slices.DeleteFunc(store.LocalTitles(), func(l store.Local) bool { return l.ID != "tt67" })
+			upload(Current(), mine, func(store.Local) []stremio.Video { return vs }, map[string]int64{"tt67": mt.UnixMilli()}, false)
+			if n := f.putCount(); n != c.want {
+				t.Errorf("sent %d times, want %d", n, c.want)
+			}
+		})
+	}
+}
+
+// An anime the account has twice, played on another device: what came in from
+// one item isn't sent on to the other.
+func TestSyncNowLeavesOtherCopy(t *testing.T) {
+	vs := []stremio.Video{{ID: "tt68:1:1", Season: 1, Episode: 1}, {ID: "tt68:1:2", Season: 1, Episode: 2}}
+	raw := accItem("tt68", "series", "2026-12-01T10:00:00.000Z", `{"lastWatched":"2026-12-01T10:00:00.000Z","video_id":"tt68:1:1"}`)
+	at := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	l := store.Local{ID: "tt68", Type: "series", At: at.Unix(), LastWatched: at.Unix(), Season: 1, Episode: 2, Pos: 300, Dur: 1440}
+	for _, c := range []struct {
+		synced time.Time
+		sent   bool
+	}{{at, false}, {at.Add(-time.Hour), true}} {
+		b, err := uploadItem(raw, "tt68", l, func(store.Local) []stremio.Video { return vs }, at.Add(time.Hour), c.synced.UnixMilli())
+		if err != nil || (b != nil) != c.sent {
+			t.Errorf("synced at %v: sent %s, %v; want sent %v", c.synced, b, err, c.sent)
+		}
 	}
 }
 

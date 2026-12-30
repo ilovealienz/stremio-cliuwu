@@ -167,7 +167,11 @@ func FetchTargetInfo(e store.HistoryEntry) tea.Cmd {
 		}
 
 		m := stremio.Meta{ID: e.ID, Type: e.Type, Name: e.Name, Source: e.Source, Base: e.Base}
-		for _, v := range stremio.GetSeriesMeta(addons, m).Videos {
+		sm := stremio.GetSeriesMeta(addons, m)
+		if v, ok := sm.Kitsu(e.VideoID); ok {
+			return targetInfoMsg{Key: targetKey(e), Video: v}
+		}
+		for _, v := range sm.Videos {
 			if v.ID == e.VideoID || (v.Season == e.Season && v.Episode == e.Episode) {
 				return targetInfoMsg{Key: targetKey(e), Video: v}
 			}

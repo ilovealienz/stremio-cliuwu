@@ -3,6 +3,7 @@ package account
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +410,252 @@ func TestHugeKitsuEpisode(t *testing.T) {
 	out, ids := asKitsu(vs, "9")
 	if len(out) != 1 || ids["tt1:1:1"] == "" || ids["tt1:1:2"] != "" {
 		t.Fatalf("%d episodes, ids %v", len(out), ids)
+	}
+}
+
+// The whole show's list didn't load, so an anime has only the episodes of the
+// part opened. Its imdb show on the account keeps matching its own episodes.
+func TestPartOfAnAnimeLeavesTheShow(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, kit := fmt.Sprintf("tt84%d", runs), fmt.Sprintf("kitsu:98%d", runs)
+	all := cours(tt, "1", "2")
+	part := []stremio.Video{{ID: kit + ":1", Season: 1, Episode: 1}, {ID: kit + ":2", Season: 1, Episode: 2}}
+	tr := Track{ShowID: kit, VideoID: tt + ":2:1", Name: "A", Type: "series", Videos: all}
+	Progress(tr, 300, 1440, true)
+	Flush(2 * time.Second)
+
+	tr.VideoID, tr.Videos = kit+":2", part
+	Progress(tr, 300, 1440, false)
+	Finished(tr, 1440)
+	Flush(2 * time.Second)
+	if s := f.state(tt); deref(s.VideoID) != tt+":2:1" || !blank(deref(s.Watched)) {
+		t.Errorf("the show's place is %s, ticks %q", deref(s.VideoID), deref(s.Watched))
+	}
+	if s := f.state(kit); deref(s.Watched) == "" {
+		t.Error("the tick didn't go to the part")
+	}
+
+	l := store.Local{ID: kit, Name: "A", Type: "series", At: now().Add(time.Hour).Unix(), Watched: [][2]int{{1, 2}}}
+	videos := part
+	Upload([]store.Local{l}, func(store.Local) []stremio.Video { return videos })
+	if s := f.state(tt); !blank(deref(s.Watched)) {
+		t.Errorf("uploaded ticks %q", deref(s.Watched))
+	}
+	videos = all
+	if _, err := Upload([]store.Local{l}, func(store.Local) []stremio.Video { return videos }); err != nil {
+		t.Fatal(err)
+	}
+	w, ok := decodeWatched(deref(f.state(tt).Watched), episodeIDs(all))
+	if !ok || !slices.Contains(w, true) {
+		t.Errorf("ticks don't match the show: %q", deref(f.state(tt).Watched))
+	}
+}
+
+// Another addon answers for an anime with ids of its own: none of them go on
+// the imdb show.
+func TestForeignIDsLeaveTheShow(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, kit := fmt.Sprintf("tt83%d", runs), fmt.Sprintf("kitsu:97%d", runs)
+	tr := Track{ShowID: kit, VideoID: tt + ":2:1", Name: "A", Type: "series", Videos: cours(tt, "1", "2")}
+	Progress(tr, 300, 1440, true)
+	Flush(2 * time.Second)
+	tr.VideoID, tr.Videos = "mal:5:1", []stremio.Video{{ID: "mal:5:1", Season: 1, Episode: 1}}
+	Progress(tr, 400, 1440, true)
+	Flush(2 * time.Second)
+	tr.VideoID, tr.Videos = "mal:5:2", nil
+	Progress(tr, 400, 1440, true)
+	Flush(2 * time.Second)
+	if s := f.state(tt); deref(s.VideoID) != tt+":2:1" {
+		t.Errorf("the show's place is %s", deref(s.VideoID))
+	}
+}
+
+// Ticks sent to a kitsu item keep its episodes' kitsu ids, whichever ids
+// anime are kept under.
+func TestUploadToAKitsuItem(t *testing.T) {
+	f := setup(t)
+	runs++
+	kit := fmt.Sprintf("kitsu:94%d", runs)
+	all := cours(fmt.Sprintf("tt81%d", runs), "1", kit[6:])
+	l := store.Local{ID: kit, Type: "series", At: now().Unix(), Watched: [][2]int{{2, 2}}}
+	raw, err := uploadItem(nil, kit, l, func(store.Local) []stremio.Video { return all }, now(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.items[kit] = raw
+	if w := bitsOf(t, f, kit, 4); !w[1] || w[0] {
+		t.Errorf("ticks = %v", w)
+	}
+}
+
+// Season 2 of an anime reached here as a kitsu item, or was watched here,
+// while the whole show's list failed. It is numbered as season 2 once that
+// loads, and isn't sent before.
+func TestPartNumbersWait(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, a, b := fmt.Sprintf("tt82%d", runs), fmt.Sprintf("95%d", runs), fmt.Sprintf("96%d", runs)
+	kit := "kitsu:" + b
+	all := cours(tt, a, b)
+	part := []stremio.Video{{ID: kit + ":1", Season: 1, Episode: 1, Part: true}, {ID: kit + ":2", Season: 1, Episode: 2, Part: true}}
+	videos := part
+	Episodes = func(string) []stremio.Video { return videos }
+	t.Cleanup(func() { Episodes = nil })
+	mt := time.Now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items[kit] = accItem(kit, "series", mt, `{"video_id":"`+kit+`:2","timeOffset":60000,"duration":1440000,"lastWatched":"`+mt+`"}`)
+	Pull(true)
+	if ids := store.PartIDs(); !slices.Contains(ids, kit) {
+		t.Fatalf("parts = %v", ids)
+	}
+	ApplyBits(kit, all)
+	if st := store.EpisodeStates(kit); st[[2]int{2, 2}].Position != 60 || len(st) != 1 {
+		t.Errorf("episodes = %v", st)
+	}
+
+	// Pulled again, it takes the show's number at once.
+	store.SetWatchedByEpisode(store.HistoryEntry{ID: kit, Type: "series", VideoID: kit + ":1", Season: 1, Episode: 1, Part: true}, true)
+	videos = all
+	if _, _, ok := kitsuEp(store.Remote{ID: kit, Type: "series", VideoID: kit + ":2"}); !ok || len(store.PartIDs()) != 0 {
+		t.Errorf("found %v, parts %v", ok, store.PartIDs())
+	}
+
+	l := store.Local{ID: kit, Name: "A", Type: "series", At: now().Add(2 * time.Hour).Unix(), Watched: [][2]int{{1, 2}}, Part: true}
+	Upload([]store.Local{l}, func(store.Local) []stremio.Video { return all })
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if raw := f.items[tt]; raw != nil {
+		t.Errorf("season 1 was sent: %s", raw)
+	}
+}
+
+// A one episode anime with no imdb id has the title's own id for its episode.
+func TestPullSingleEpisodeAnime(t *testing.T) {
+	f := setup(t)
+	runs++
+	kit := fmt.Sprintf("kitsu:97%d", runs)
+	videos := []stremio.Video{{ID: kit, Season: 1, Episode: 1}}
+	Episodes = func(string) []stremio.Video { return videos }
+	t.Cleanup(func() { Episodes = nil })
+	mt := now().Add(time.Hour).UTC().Format("2006-01-02T15:04:05.000Z")
+	f.items[kit] = accItem(kit, "series", mt, `{"video_id":"`+kit+`","timeOffset":600000,"duration":1440000,"lastWatched":"`+mt+`"}`)
+	Pull(true)
+	if st := store.EpisodeStates(kit); st[[2]int{1, 1}].Position != 600 {
+		t.Errorf("episodes = %v", st)
+	}
+	if h := store.LoadHistory().Items; !slices.ContainsFunc(h, func(e store.HistoryEntry) bool {
+		return e.ID == kit && e.VideoID == kit && e.Season == 1 && e.Episode == 1 && e.Position == 600
+	}) {
+		t.Error("not in history")
+	}
+}
+
+// Season 2 watched by its own list, numbered from 1, isn't sent as season 1
+// when the show has grown to have both.
+func TestUploadOwnNumbers(t *testing.T) {
+	for _, kitsu := range []bool{false, true} {
+		f := setup(t)
+		Kitsu.Store(kitsu)
+		t.Cleanup(func() { Kitsu.Store(false) })
+		runs++
+		tt, a, b := fmt.Sprintf("tt83%d", runs), fmt.Sprintf("98%d", runs), fmt.Sprintf("99%d", runs)
+		l := store.Local{ID: "kitsu:" + b, Name: "A", Type: "series", At: now().Unix(), Season: 1, Episode: 2, Watched: [][2]int{{1, 2}}, WatchedAt: []int64{now().Unix()}, Own: true}
+		if _, err := Upload([]store.Local{l}, func(store.Local) []stremio.Video { return cours(tt, a, b) }); err != nil {
+			t.Error(err)
+		}
+		if f.items["kitsu:"+a] != nil || f.items[tt] != nil {
+			t.Errorf("kitsu %v: sent as season 1", kitsu)
+		}
+		if f.items["kitsu:"+b] == nil {
+			t.Errorf("kitsu %v: not sent", kitsu)
+		} else if w := bitsOf(t, f, "kitsu:"+b, 4); !slices.Equal(w, []bool{false, true, false, false}) {
+			t.Errorf("kitsu %v: ticks = %v", kitsu, w)
+		}
+	}
+}
+
+// The kitsu addon gives a lone episode, such as an OVA, its entry's id.
+// Another device reads its place and tick.
+func TestLoneEpisode(t *testing.T) {
+	setup(t)
+	runs++
+	id := fmt.Sprintf("kitsu:77%d", runs)
+	vs := []stremio.Video{{ID: id, Season: 1, Episode: 1}}
+	Progress(Track{ShowID: id, VideoID: id, Name: "OVA", Type: "series", Videos: vs}, 600, 1440, true)
+	Flush(2 * time.Second)
+	forgetSeen(true)
+	if _, err := Pull(true); err != nil {
+		t.Fatal(err)
+	}
+	if e := store.EpisodeStates(id)[[2]int{1, 1}]; e.Position != 600 {
+		t.Errorf("place = %+v", e)
+	}
+	if c := store.ContinueList(100); !slices.ContainsFunc(c, func(c store.ContinueItem) bool { return c.Entry.VideoID == id && c.Position == 600 }) {
+		t.Error("not on home")
+	}
+}
+
+// One that is an episode of the whole show goes up by that id too, with
+// kitsu ids on.
+func TestLoneEpisodeOfAShow(t *testing.T) {
+	f := setup(t)
+	Kitsu.Store(true)
+	t.Cleanup(func() { Kitsu.Store(false) })
+	runs++
+	tt, a, b := fmt.Sprintf("tt78%d", runs), fmt.Sprintf("78%d", runs), fmt.Sprintf("79%d", runs)
+	vs := append(cours(tt, a, a+"0"), stremio.Video{ID: tt + ":3:1", Season: 3, Episode: 1, KitsuID: b, KitsuEpisode: 1})
+	tr := Track{ShowID: "kitsu:" + b, VideoID: tt + ":3:1", Name: "AoT", Type: "series", Videos: vs}
+	Mark(tr, []string{tt + ":3:1"}, true)
+	Progress(tr, 300, 1440, true)
+	Flush(2 * time.Second)
+	it, err := parseItem(f.items["kitsu:"+b], Track{}, time.Time{})
+	if err != nil || it.video() != "kitsu:"+b || !strings.HasPrefix(deref(it.st.Watched), "kitsu:"+b+":1:e") {
+		t.Fatalf("%v, sent %s", err, f.items["kitsu:"+b])
+	}
+	if v, ok := fromKitsu(vs, it.video()); !ok || v.ID != tt+":3:1" {
+		t.Errorf("read back as %+v", v)
+	}
+	if w := readField(deref(it.st.Watched), vs); !w[[2]int{3, 1}] {
+		t.Errorf("ticks read back: %v", w)
+	}
+}
+
+// The account has an anime's first part, and the next one is played from the
+// whole show's screen, which goes by the imdb id: it is still known to be the
+// title's, so deleting that reaches its item too.
+func TestWipeReachesPartPlayedFromWholeShow(t *testing.T) {
+	f := setup(t)
+	runs++
+	tt, a, b := fmt.Sprintf("tt91%d", runs), fmt.Sprintf("91%d", runs), fmt.Sprintf("92%d", runs)
+	vs := cours(tt, a, b)
+	Episodes = func(string) []stremio.Video { return vs }
+	t.Cleanup(func() { Episodes = nil })
+	ks, _ := asKitsu(vs, a)
+	f.items["kitsu:"+a] = accItem("kitsu:"+a, "series", "2026-12-16T10:00:00.000Z",
+		`{"lastWatched":"2026-12-16T10:00:00.000Z","timesWatched":1,"video_id":"kitsu:`+a+`:3","watched":"`+encodeWatched([]bool{true, true, true}, episodeIDs(ks))+`"}`)
+	if _, err := Pull(true); err != nil {
+		t.Fatal(err)
+	}
+	ApplyBits("kitsu:"+a, vs)
+	id := tt + ":2:1"
+	store.AddHistory(store.HistoryEntry{ID: tt, Type: "series", Name: "AoT", Source: "anime", VideoID: id, Season: 2, Episode: 1}, 100)
+	store.UpdatePosition(id, 1440, 1440)
+	Finished(Track{ShowID: tt, VideoID: id, Name: "AoT", Type: "series", Videos: vs}, 1440)
+	Flush(2 * time.Second)
+	if w := bitsOf(t, f, "kitsu:"+b, 4); !w[0] {
+		t.Fatal("the second part didn't go to its kitsu item")
+	}
+	Mark(Track{ShowID: tt, VideoID: tt + ":1:1", Name: "AoT", Type: "series", Videos: vs}, []string{tt + ":1:1"}, true)
+	home := store.LocalID(tt, "")
+	Wipe(Track{ShowID: home, VideoID: home, Name: "AoT", Type: "series"})
+	Flush(2 * time.Second)
+	for _, k := range []string{a, b} {
+		if s := f.state("kitsu:" + k); !noTicks(deref(s.Watched)) {
+			t.Errorf("kitsu:%s keeps its ticks, title %s has %v", k, home, store.Aliases(home))
+		}
+	}
+	if store.IsOrder(home) {
+		t.Error("the title counts as a watch order")
 	}
 }

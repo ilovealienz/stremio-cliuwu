@@ -130,3 +130,45 @@ func TestSeasonListStartsWhereYouAre(t *testing.T) {
 	}
 	want("all watched", 1, 0, 1, 2, 3)
 }
+
+// So does an anime opened by its first part, or by one that is several
+// seasons. A later part and the specials open on themselves.
+func TestAnimeStartsWhereYouAre(t *testing.T) {
+	saved, savedCfg := ctx, store.CfgNow()
+	t.Cleanup(func() { ctx = saved; store.UseConfig(savedCfg) })
+	ctx = &appCtx{cfg: &store.Config{}, player: player.New(store.Config{})}
+	store.UseConfig(store.Config{HistoryMax: 50})
+	t.Cleanup(func() { store.ClearShow("tt93"); store.ClearShow("kitsu:933") })
+
+	sm := stremio.SeriesMeta{ID: "tt93"}
+	parts := []string{"930", "931", "932", "932", "933"} // by season
+	for season, part := range parts {
+		sm.Videos = append(sm.Videos, stremio.Video{ID: fmt.Sprintf("tt93:%d:1", season), Season: season, Episode: 1, KitsuID: part, KitsuEpisode: 1})
+	}
+	want := func(when, id string, season int) {
+		t.Helper()
+		s := newSeasonScreen(stremio.Meta{ID: id, Name: "Anime", Type: "series", Source: "anime"}, noSeason)
+		s.SetSize(100, 30)
+		s.Update(seriesMetaMsg{id: s.id, sm: sm, seasons: []int{0, 1, 2, 3, 4}})
+		if got := s.list.Selected(); got != season {
+			t.Errorf("%s, %s: on season %d, want %d", when, id, got, season)
+		}
+	}
+	in := func(id string, season int) {
+		store.AddHistory(store.HistoryEntry{ID: id, Name: "Anime", Type: "series", Season: season, Episode: 1, VideoID: fmt.Sprintf("tt93:%d:1", season)}, 100)
+		store.UpdatePosition(fmt.Sprintf("tt93:%d:1", season), 600, 1440)
+	}
+	want("new", "kitsu:931", 1)
+	want("new", "kitsu:932", 2)
+	in("tt93", 3)
+	want("in season 3", "kitsu:930", 0)
+	want("in season 3", "kitsu:931", 3)
+	want("in season 3", "kitsu:932", 3)
+	want("in season 3", "kitsu:933", 4)
+	store.ClearShow("tt93")
+
+	in("kitsu:933", 4) // as it came from the account
+	want("in season 4", "tt93", 4)
+	want("in season 4", "kitsu:931", 4)
+	want("in season 4", "kitsu:932", 2)
+}

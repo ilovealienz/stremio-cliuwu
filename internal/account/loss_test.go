@@ -165,7 +165,7 @@ func TestUploadPartsShareAnItem(t *testing.T) {
 // A heart on the website isn't newer watching.
 func TestLibraryChangeKeepsNewerPosition(t *testing.T) {
 	f := setup(t)
-	const id = "tt8820"
+	const id = "tt990820"
 	base := time.Now().Add(-3 * time.Hour)
 	store.AddHistory(store.HistoryEntry{ID: id, Name: "F", Type: "movie", VideoID: id}, 0)
 	store.UpdatePosition(id, 1200, 5400)

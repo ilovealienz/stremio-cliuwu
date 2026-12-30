@@ -117,3 +117,78 @@ func TestOwnPushIsNotElsewhere(t *testing.T) {
 		t.Errorf("a clock ahead elsewhere: the account is at %s", got)
 	}
 }
+
+// Ticked by hand while left paused part way, or while its stop waits: the
+// place doesn't come back. Played on, it's the newest again.
+func TestTickEndsThePlace(t *testing.T) {
+	film := Track{ShowID: "tt2", VideoID: "tt2", Name: "Film", Type: "movie"}
+	for _, c := range []struct {
+		how   string
+		t     Track
+		ids   []string
+		place string
+	}{
+		{"paused", show(), []string{"tt1:1:2"}, "tt1:1:3 0.001"},
+		{"paused", show(), []string{"tt1:1:1"}, "tt1:1:2 1000"}, // another episode
+		{"paused", film, nil, "tt2 0"},
+		{"played on", show(), []string{"tt1:1:2"}, "tt1:1:2 1001"},
+		{"played on", film, nil, "tt2 1001"},
+		{"waiting", show(), []string{"tt1:1:2"}, "tt1:1:3 0.001"},
+		{"waiting", show(), []string{"tt1:1:1"}, "tt1:1:2 1000"},
+		{"waiting", film, nil, "tt2 0"},
+	} {
+		f := setup(t)
+		Progress(c.t, 900, 1500, false)
+		Flush(2 * time.Second)
+		advance(time.Hour)
+		Progress(c.t, 1000, 1500, false)
+		if c.how == "waiting" {
+			f.fail(1000)
+			Progress(c.t, 1000, 1500, true)
+			wake()
+			for end := time.Now().Add(5 * time.Second); f.count("datastoreGet") < 2 || busy.Load(); time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the stop wasn't tried")
+				}
+			}
+			f.fail(0)
+		}
+		Mark(c.t, c.ids, true)
+		Flush(2 * time.Second)
+		advance(time.Hour)
+		switch c.how {
+		case "paused":
+			Progress(c.t, 1000, 1500, true)
+		case "played on":
+			Progress(c.t, 1001, 1500, true)
+		}
+		Flush(2 * time.Second)
+		if got := f.place(c.t.ShowID); got != c.place {
+			t.Errorf("%s, ticked %v: the account is at %s, want %s", c.how, c.ids, got, c.place)
+		}
+		if c.t.Type == "movie" && state(f.last(t))["timesWatched"] != 1.0 {
+			t.Errorf("%s: watched %v times", c.how, state(f.last(t))["timesWatched"])
+		}
+		if playing() || Waiting() != 0 {
+			t.Errorf("%s, ticked %v: playing %v, %d waiting", c.how, c.ids, playing(), Waiting())
+		}
+	}
+}
+
+// One finished keeps its stop when ticked with its season: it says when it was
+// watched.
+func TestTickKeepsAFinishedStop(t *testing.T) {
+	f := setup(t)
+	tr := show()
+	Progress(tr, 1000, 1500, false)
+	Flush(2 * time.Second)
+	advance(time.Hour)
+	at := now()
+	Progress(tr, 1450, 1500, false)
+	Mark(tr, []string{"tt1:1:1", "tt1:1:2"}, true)
+	Progress(tr, 1450, 1500, true)
+	Flush(2 * time.Second)
+	if got := state(f.last(t))["lastWatched"]; got != stamp(at) {
+		t.Errorf("last watched %v, want %v", got, stamp(at))
+	}
+}

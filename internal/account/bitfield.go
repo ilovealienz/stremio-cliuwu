@@ -123,6 +123,28 @@ func noTicks(field string) bool {
 	return ok && !slices.ContainsFunc(bits, func(b byte) bool { return b != 0 })
 }
 
+// tickedFrom reports an episode of show that field has watched, without the
+// episode list: the anchor, the last one ever ticked, is one place known, and
+// those before it in its season are at most as many places back as their
+// numbers say. All from the episode to the anchor are watched then.
+func tickedFrom(field, show string, season, episode int) (anchor string, to int, ok bool) {
+	i := strings.LastIndexByte(field, ':')
+	j := strings.LastIndexByte(field[:max(i, 0)], ':')
+	if j < 0 || blank(field) {
+		return "", 0, false
+	}
+	s, to, ok := episodeOf(show, field[:j])
+	n, err := strconv.Atoi(field[j+1 : i])
+	if !ok || err != nil || s != season || to < episode || n <= to-episode {
+		return "", 0, false
+	}
+	bits, ok := unpack(field)
+	for b := n - 1; ok && b >= n-1-(to-episode); b-- {
+		ok = b/8 < len(bits) && bits[b/8]>>(b%8)&1 != 0
+	}
+	return field[:j], to, ok
+}
+
 func encodeWatched(w []bool, ids []string) string {
 	bits := make([]byte, (len(w)+7)/8)
 	last := 0

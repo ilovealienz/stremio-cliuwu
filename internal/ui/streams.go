@@ -386,7 +386,7 @@ func historyEntry(t store.StreamTarget) store.HistoryEntry {
 	if t.Queue != nil {
 		v := t.Queue.Episodes[t.Queue.Index]
 		entry.Season, entry.Episode, entry.EpTitle = t.Queue.Season, v.Episode, v.Title
-		entry.EpisodeTotal = len(t.Queue.Episodes)
+		entry.EpisodeTotal, entry.Part = len(t.Queue.Episodes), v.Part
 
 		// Upcoming rather than Next: an episode that hasn't aired still needs
 		// recording, or catching up with a season looks like finishing it.

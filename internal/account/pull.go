@@ -31,6 +31,8 @@ var (
 	passed   map[string]bool  // ids in seen that no addon claimed
 	pulled   bool             // seen is from a whole pull since signing in
 	unread   map[string]bool  // ids sent on top of another device's change, not read yet
+	bare     map[string]bool  // ids in seen that have nothing but a place in the Library
+	cleared  map[string]bool  // of those, the ones that had more before
 	stampNo  int64            // the last sync's number, which history and favourites have too
 	unsynced bool             // seen changed since
 )
@@ -42,9 +44,11 @@ type syncState struct {
 	Pulled bool             `json:"pulled,omitempty"`
 	Lib    []string         `json:"lib,omitempty"`
 
-	Passed []string `json:"passed"`
-	Unread []string `json:"unread,omitempty"`
-	Stamp  int64    `json:"stamp,omitempty"`
+	Passed  []string `json:"passed"`
+	Unread  []string `json:"unread,omitempty"`
+	Bare    []string `json:"bare,omitempty"`
+	Emptied []string `json:"emptied,omitempty"`
+	Stamp   int64    `json:"stamp,omitempty"`
 }
 
 func loadSeen() {
@@ -71,6 +75,14 @@ func loadSeen() {
 	for _, id := range st.Unread {
 		unread[id] = true
 	}
+	bare = map[string]bool{}
+	for _, id := range st.Bare {
+		bare[id] = true
+	}
+	cleared = map[string]bool{}
+	for _, id := range st.Emptied {
+		cleared[id] = true
+	}
 	if st.Passed == nil { // saved before these were kept apart
 		for id := range seen {
 			if !Syncable(id) {
@@ -90,6 +102,14 @@ func saveSeen() error {
 		st.Unread = append(st.Unread, id)
 	}
 	slices.Sort(st.Unread)
+	for id := range bare {
+		st.Bare = append(st.Bare, id)
+	}
+	slices.Sort(st.Bare)
+	for id := range cleared {
+		st.Emptied = append(st.Emptied, id)
+	}
+	slices.Sort(st.Emptied)
 	for id := range lib {
 		st.Lib = append(st.Lib, id)
 	}
@@ -122,11 +142,16 @@ func sent(items, was []json.RawMessage) {
 	defer seenMu.Unlock()
 	loadSeen()
 	unsynced = true
+	hidden := map[string]bool{} // out of the Library, with a place not read then
 	for _, raw := range was {
-		var h itemHead
+		var h struct {
+			itemHead
+			State itemState `json:"state"`
+		}
 		if json.Unmarshal(raw, &h) != nil || h.ID == "" {
 			continue
 		}
+		hidden[h.ID] = h.Removed && !h.Temp && h.State.TimeOffset > 0
 		if t, err := time.Parse(time.RFC3339, h.MTime); err != nil || seen[h.ID] != t.UnixMilli() {
 			unread[h.ID] = true
 		}
@@ -142,11 +167,15 @@ func sent(items, was []json.RawMessage) {
 		}
 		stamped.Store(h.ID, deref(h.State.LastWatched))
 		if t, err := time.Parse(time.RFC3339, h.MTime); err == nil {
+			setBare(h.ID, (&item{st: h.State}).unplayed(), seen[h.ID])
 			seen[h.ID] = t.UnixMilli()
 			delete(passed, h.ID)
 		}
 		if !unread[h.ID] {
 			setLib(h.ID, !h.Removed)
+		}
+		if hidden[h.ID] && !h.Removed {
+			unread[h.ID] = true // that place counts again
 		}
 	}
 	if len(lib) != n {
@@ -169,9 +198,10 @@ func readLost() error {
 		}
 	}
 	if f < stampNo {
+		favs := store.LoadFavs().Items
 		for id := range lib {
 			seen[id] = 1
-			if len(favsOf(id)) == 0 { // one still here may have been taken off there
+			if len(favsOf(favs, id)) == 0 { // one still here may have been taken off there
 				delete(lib, id)
 			}
 		}
@@ -255,6 +285,39 @@ func olderThan(raw []byte, ms int64) bool {
 	return err == nil && t.UnixMilli() < ms
 }
 
+// setBare notes whether a title has nothing there but a place in the Library.
+// was is its time in seen before. Callers hold seenMu.
+func setBare(id string, on bool, was int64) {
+	if !on {
+		delete(bare, id)
+		delete(cleared, id)
+		return
+	}
+	if was != 0 && !bare[id] {
+		cleared[id] = true
+	}
+	bare[id] = true
+}
+
+// playedThere reports a title the account has more of than a place in the
+// Library.
+func playedThere(id string) bool {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	return seen[id] != 0 && !bare[id]
+}
+
+// clearedThere reports a title the account had more of before. With no other
+// copy played, it is still the one to use, or sync now would send what is
+// left here to another.
+func clearedThere(id string) bool {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	loadSeen()
+	return seen[id] != 0 && cleared[id]
+}
+
 func known(id string) bool { return seenAt(id) != 0 }
 
 // met has "key id" of titles read before a change to them, which count as seen
@@ -277,8 +340,8 @@ func seenAt(id string) int64 {
 
 // favsOf lists the favourites kept here for the account's id. An anime played
 // by two of its parts is two titles, and either may have the favourite.
-func favsOf(acc string) (out []string) {
-	for _, f := range store.LoadFavs().Items {
+func favsOf(favs []store.Favourite, acc string) (out []string) {
+	for _, f := range favs {
 		if f.Season == 0 && (f.ID == acc || slices.Contains(store.Aliases(f.ID), acc)) {
 			out = append(out, f.ID)
 		}
@@ -346,7 +409,19 @@ func pull(force bool) (int, error) {
 	pullMu.Lock()
 	defer pullMu.Unlock()
 	t := now().Round(0) // wall time, which goes on while the computer sleeps
-	key := Current().Key
+	swapMu.RLock()
+	key, sign := Current().Key, signs
+	swapMu.RUnlock()
+	hold := func() bool { // holdKey, for the same sign-in
+		if !holdKey(key) {
+			return false
+		}
+		if signs != sign {
+			swapMu.RUnlock()
+			return false
+		}
+		return true
+	}
 	seenMu.Lock()
 	d := t.Sub(lastPull)
 	wait := !force && d >= 0 && d < pullEvery
@@ -362,7 +437,7 @@ func pull(force bool) (int, error) {
 	if err != nil {
 		return 0, pullErr(key, err)
 	}
-	if !holdKey(key) {
+	if !hold() {
 		return 0, nil
 	}
 	seenMu.Lock()
@@ -407,16 +482,18 @@ func pull(force bool) (int, error) {
 		rs := make([]store.Remote, 0, len(raws))
 		var acc []string // the account's id for each of rs
 		var kitsu []store.Remote
-		var kacc []string
+		var kacc, shows []string
 		owner := map[string]string{} // imdb id: the title its kitsu entries go to
 		got := map[string]bool{}     // read, and not waiting to be sent: seen
 		none := map[string]bool{}    // no addon claims it
+		idle := map[string]bool{}    // never played there
 		for _, raw := range raws {
 			r, ok := toRemote(raw)
 			// One older than the list says is an old copy: read again next time.
 			if r.ID != "" && r.At != 0 && r.At >= rows[r.ID]/1000 && !pending(r.ID) {
 				got[r.ID] = true
-				none[r.ID] = !Syncable(r.ID) && r.Base == ""
+				idle[r.ID] = r.LastWatched == 0 && r.VideoID == "" && r.Bits == ""
+				none[r.ID] = !Syncable(r.ID) && r.Base == "" || r.Type == "series" && imdbOf(cmp.Or(r.VideoID, r.Bits)) != "" && addonID(r.ID) && !claimed(r.Type, r.ID)
 			}
 			if !ok || !got[r.ID] {
 				continue
@@ -439,9 +516,10 @@ func pull(force bool) (int, error) {
 					r.Season, r.Episode, r.Known = 0, i+1, true
 				}
 			}
-			if k, ok := kitsuEp(r); ok {
+			k, tt, ok := kitsuEp(r)
+			if ok {
 				// Every part of a long anime is one title here, as when played.
-				if tt := imdbOf(k.VideoID); tt != "" {
+				if tt != "" {
 					if owner[tt] == "" {
 						if id := store.LocalID(tt, k.VideoID); id != tt {
 							owner[tt] = id
@@ -451,9 +529,10 @@ func pull(force bool) (int, error) {
 					}
 					k.ID = owner[tt]
 				}
-				kitsu, kacc = append(kitsu, k), append(kacc, r.ID)
+				kitsu, kacc, shows = append(kitsu, k), append(kacc, r.ID), append(shows, tt)
 				continue
 			}
+			r.Part = k.Part
 			acc = append(acc, r.ID)
 			// An anime here plays under the imdb id the account has.
 			if id := store.LocalID(r.ID, r.VideoID); id != r.ID {
@@ -461,7 +540,7 @@ func pull(force bool) (int, error) {
 			}
 			rs = append(rs, r)
 		}
-		if !holdKey(key) {
+		if !hold() {
 			return n, nil // signed out, or on another profile, meanwhile
 		}
 		n += store.ApplyRemote(rs)
@@ -470,19 +549,25 @@ func pull(force bool) (int, error) {
 		rs, acc = append(rs, kitsu...), append(acc, kacc...)
 		var add []store.Favourite
 		var drop []string
+		for _, id := range acc {
+			if pending(id) {
+				delete(got, id) // changed here since it was read: read again next time
+			}
+		}
+		kept := store.LoadFavs().Items // once: a big Library made this slow
 		seenMu.Lock()
 		for i, r := range rs {
-			if r.Type != "movie" && r.Type != "series" && r.Type != "other" || seen[acc[i]] != was[acc[i]] {
-				continue // sent since this was read: older than what is here
+			if r.Type != "movie" && r.Type != "series" && r.Type != "other" || !got[acc[i]] || seen[acc[i]] != was[acc[i]] {
+				continue // changed since this was read: older than what is here
 			}
 			switch {
 			case r.Library && !lib[acc[i]]:
-				if len(favsOf(acc[i])) > 0 {
+				if len(favsOf(kept, acc[i])) > 0 {
 					break // kept as another part of the same anime
 				}
 				add = append(add, store.Favourite{Name: r.Name, ID: r.ID, Type: r.Type, Source: r.Source, Base: r.Base})
 			case !r.Library && lib[acc[i]]:
-				drop = append(append(drop, r.ID), favsOf(acc[i])...)
+				drop = append(append(drop, r.ID), favsOf(kept, acc[i])...)
 			}
 			setLib(acc[i], r.Library)
 		}
@@ -491,6 +576,7 @@ func pull(force bool) (int, error) {
 				seen[id] = rows[id]
 				delete(passed, id)
 				delete(unread, id)
+				setBare(id, idle[id], was[id])
 				if none[id] {
 					passed[id] = true
 				}
@@ -514,14 +600,27 @@ func pull(force bool) (int, error) {
 		}
 		for i, r := range rs {
 			store.NoteAlias(r.ID, acc[i])
+			if strings.HasPrefix(acc[i], "tmdb:") {
+				v := r.VideoID
+				if v == "" && claimed(r.Type, acc[i]) {
+					v = r.Bits // only ticked
+				}
+				if tt := imdbOf(v); tt != "" && (r.Known || r.VideoID == "") {
+					store.Fold(r.ID, v)       // there under its imdb id too
+					store.NoteAlias(r.ID, tt) // its history row, if it has one, won't always say so
+				}
+			}
 		}
-		for _, r := range kitsu {
-			store.Fold(r.ID, r.VideoID)
+		for i, r := range kitsu {
+			store.Fold(r.ID, shows[i]+":")
+			if shows[i] != "" {
+				store.NoteAlias(r.ID, shows[i]) // or one only ticked isn't found by it
+			}
 		}
 		swapMu.RUnlock()
 	}
 
-	if !holdKey(key) {
+	if !hold() {
 		return n, nil
 	}
 	defer swapMu.RUnlock()
@@ -597,10 +696,28 @@ func toRemote(raw []byte) (store.Remote, bool) {
 			r.Type, r.Source = "other", "other" // a library entry's files
 		}
 	}
+	show := h.ID
 	if h.Type == "movie" {
 		r.Watched = s.TimesWatched > 0 // stremio leaves flaggedWatched when it's unticked
 	} else {
-		r.Season, r.Episode, r.Known = episodeOf(h.ID, r.VideoID)
+		if tt := imdbOf(r.VideoID); tt != "" && r.Type == "series" && addonID(h.ID) && claimed(h.Type, h.ID) {
+			show = tt // an addon's title with imdb episodes
+		}
+		r.Season, r.Episode, r.Known = episodeOf(show, r.VideoID)
+		if show != h.ID && !Syncable(h.ID) && r.Known {
+			// It may number them its own way, as a watch order does.
+			var videos []stremio.Video
+			if Episodes != nil {
+				videos = Episodes(h.ID)
+			}
+			i := slices.IndexFunc(videos, func(v stremio.Video) bool { return v.ID == r.VideoID })
+			if r.Known = i >= 0; r.Known {
+				r.Season, r.Episode = videos[i].Season, videos[i].Episode
+			}
+		}
+	}
+	if imdbOf(r.Bits) != "" && addonID(h.ID) {
+		r.Item = h.ID
 	}
 	r.NoTicks = noTicks(r.Bits)
 	// 1 ms is core's "up next" marker, not a place to resume from, and
@@ -615,21 +732,72 @@ func toRemote(raw []byte) (store.Remote, bool) {
 	// Only films get timesWatched from here, so for a show it can be 0.
 	r.Start = r.Type == "series" && s.TimeOffset == 1
 	r.Next = !r.Played && r.Start && (!h.Removed || h.Temp)
+	if r.Type == "series" && r.Known && s.TimeOffset == 0 {
+		// Finished with nothing after it, as a season's last: still the current
+		// one there, but not one to go on with. The last one ticked stands for
+		// it, as after ticking a season here.
+		if v, ep, ok := tickedFrom(r.Bits, show, r.Season, r.Episode); ok {
+			r.VideoID, r.Episode, r.Watched = v, ep, true
+			r.Played = r.Played || s.FlaggedWatched > 0 // else only ticked
+		}
+	}
+	r.Idle = r.Type != "other" && r.VideoID != "" && s.TimeOffset == 0 && !r.Watched
+	r.Left = r.Type == "series" && h.Removed && !h.Temp && !r.Watched
 	return r, true
 }
 
 // kitsuEp reads an account's kitsu episode as the episode here, which
-// carries an imdb id when the anime addon has one for it.
-func kitsuEp(r store.Remote) (store.Remote, bool) {
-	if r.Type != "series" || Episodes == nil || !strings.HasPrefix(r.VideoID, "kitsu:") {
-		return r, false
+// carries an imdb id when the anime addon has one for it. show is that id.
+func kitsuEp(r store.Remote) (_ store.Remote, show string, ok bool) {
+	ticked := r.VideoID == "" && !r.NoTicks && strings.HasPrefix(r.ID, "kitsu:")
+	if r.Type != "series" || Episodes == nil || !ticked && !strings.HasPrefix(r.VideoID, "kitsu:") {
+		return r, "", false
 	}
-	v, ok := fromKitsu(Episodes(r.ID), r.VideoID)
+	videos := Episodes(r.ID)
+	v, ok := fromKitsu(videos, r.VideoID)
+	if !ok && r.Pos == 0 && (ticked || r.Start) {
+		// Only ticked, or next is one the whole show leaves out: any of its
+		// episodes says which show it is.
+		v, show = laterPart(videos, r)
+		if show != "" && v.ID == "" {
+			store.Whole(r.ID, videos)
+			r.VideoID, r.Known, r.Start, r.Next = "", false, false, false
+			return r, show, true
+		}
+		ok = show != ""
+	}
 	if !ok {
-		return r, false
+		r.Part = len(videos) == 0 || videos[0].Part
+		return r, "", false
 	}
+	store.Whole(r.ID, videos)
 	r.VideoID, r.Season, r.Episode, r.Known = v.ID, v.Season, v.Episode, true
-	return r, true
+	return r, imdbOf(v.ID), true
+}
+
+// laterPart is the imdb show r's kitsu entry is in, and the first episode it
+// has of that entry after r's, if any.
+func laterPart(videos []stremio.Video, r store.Remote) (next stremio.Video, show string) {
+	n, err := strconv.Atoi(strings.TrimPrefix(r.VideoID, r.ID+":"))
+	for _, v := range videos {
+		if v.KitsuID == "" || "kitsu:"+v.KitsuID != r.ID || imdbOf(v.ID) == "" {
+			continue
+		}
+		show = imdbOf(v.ID)
+		if err == nil && v.KitsuEpisode > n && (next.ID == "" || v.KitsuEpisode < next.KitsuEpisode) {
+			next = v
+		}
+	}
+	return next, show
+}
+
+// claimed reports whether an installed addon can open an addon's title.
+func claimed(typ, id string) bool {
+	if Claimed == nil {
+		return false
+	}
+	base, _ := Claimed(typ, id)
+	return base != ""
 }
 
 // source is the catalog a title would have come from here.
@@ -652,8 +820,11 @@ func unix(s string) int64 {
 }
 
 // episodeOf reads "<show>:<season>:<episode>", or an anime's
-// "<show>:<episode>", which has one season.
+// "<show>:<episode>", which has one season, or its "<show>" alone.
 func episodeOf(show, video string) (season, episode int, ok bool) {
+	if video == show && Syncable(show) && source(show, "series") == "anime" {
+		return 1, 1, true // the only episode of a short one
+	}
 	rest, found := strings.CutPrefix(video, show+":")
 	a, b, two := strings.Cut(rest, ":")
 	if found && !two && Syncable(show) && source(show, "series") == "anime" {
@@ -674,7 +845,10 @@ func episodeOf(show, video string) (season, episode int, ok bool) {
 // list is known.
 // A title the account has twice keeps an episode watched if either has it.
 func ApplyBits(id string, videos []stremio.Video) {
-	noteOrder(id, videos)
+	id = store.Whole(id, videos)
+	if !noteOrder(id, videos) {
+		noteSame(id, videos)
+	}
 	if strings.HasPrefix(id, "kitsu:") {
 		// Watched on another device, it came in under its imdb id.
 		if i := slices.IndexFunc(videos, func(v stremio.Video) bool { return imdbOf(v.ID) != "" }); i >= 0 {
@@ -698,6 +872,19 @@ func ApplyBits(id string, videos []stremio.Video) {
 			read[i][se] = either[se]
 		}
 		store.ApplyRemoteBits(id, f, read[i])
+	}
+	store.NoteNext(id, videos)
+}
+
+// noteSame has history know an addon's title whose episodes are all of one
+// imdb show, as what was watched on another device came in under that.
+func noteSame(id string, videos []stremio.Video) {
+	if len(videos) == 0 || strings.HasPrefix(id, "tt") || Syncable(id) && source(id, "series") == "anime" {
+		return
+	}
+	tt := imdbOf(videos[0].ID)
+	if tt != "" && !slices.ContainsFunc(videos, func(v stremio.Video) bool { return imdbOf(v.ID) != tt }) {
+		store.NoteSame(id, tt)
 	}
 }
 
@@ -755,7 +942,8 @@ func SyncNow(titles []store.Local, videos func(store.Local) []stremio.Video) (in
 	if !signedIn() {
 		return 0, 0, ErrSession
 	}
-	key := Current().Key
+	who := Current()
+	key := who.Key
 	defer func() {
 		if err == nil && (!signedIn() || Current().Key != key) {
 			err = ErrSession // cut short: not all of it went
@@ -779,6 +967,10 @@ func SyncNow(titles []store.Local, videos func(store.Local) []stremio.Video) (in
 	syncing.Store(false)
 	mu.Lock()
 	sent := max(queued-len(marks), 0)
+	if Current().Key != key {
+		mu.Unlock()
+		return 0, sent, ErrSession // someone else's now, and so is what waits
+	}
 	if Manual.Load() {
 		savePending()
 	}
@@ -791,6 +983,6 @@ func SyncNow(titles []store.Local, videos func(store.Local) []stremio.Video) (in
 		// Taken off elsewhere, and so here by the pull: not to go back up.
 		titles[i].Fav = l.Fav && slices.ContainsFunc(favs, func(f store.Favourite) bool { return f.ID == l.ID && f.Season == 0 })
 	}
-	out, err = upload(titles, videos, before, whole)
+	out, err = upload(who, titles, videos, before, whole)
 	return in, out + sent, err
 }

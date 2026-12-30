@@ -251,6 +251,8 @@ type HistoryEntry struct {
 	Position float64 `json:"position,omitempty"`
 	Duration float64 `json:"duration,omitempty"`
 	Watched  bool    `json:"watched"`
+	Off      bool    `json:"-"` // out of Continue Watching on the account since
+	Left     bool    `json:"-"` // of a show out of the Library there
 
 	// The addon that served this, for library entries. Their files live
 	// behind a meta lookup rather than a stream search, so resuming one
@@ -267,6 +269,8 @@ type HistoryEntry struct {
 	NextEpisode  int    `json:"next_episode,omitempty"`
 	NextTitle    string `json:"next_title,omitempty"`
 	NextReleased string `json:"next_released,omitempty"`
+
+	Part bool `json:"-"` // Season and Episode are a kitsu part's own: see Video.Part
 }
 
 // IsFilm tells a film from an episode. Season 0 alone doesn't: it's also the
